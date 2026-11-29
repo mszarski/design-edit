@@ -149,6 +149,7 @@ def main() -> None:
     ap.add_argument("--grad-accum", type=int, default=16,
                     help="gradient accumulation steps (batch_size=8, grad_accum=16, num_generations=8 => 16 prompts/step)")
     ap.add_argument("--max-steps", type=int, default=-1)
+    ap.add_argument("--logging-steps", type=int, default=5)
     ap.add_argument("--vllm", action="store_true", help="use vLLM (colocate) for fast rollouts")
     ap.add_argument("--n-eval", type=int, default=0)
     ap.add_argument("--eval-batch", type=int, default=4)
@@ -252,42 +253,49 @@ def main() -> None:
         return completion_ids if completion_ids is not None else [None] * len(completions)
 
     subj_cache: dict[str, bool] = {}
+    subj_lock = threading.Lock() if "threading" in dir() else __import__("threading").Lock()
 
     def _subjective_ok(b: str, patch: str, ds_txt: str | None, instruction: str, criteria_json: str | None) -> bool:
         if not criteria_json:
             return True
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
         from build_eval_v2 import grade as judge_criteria
 
         bd = parse(b)
         ad = apply_patch(bd, patch)
         key = f"{instruction}\0{b}\0{format_patch(diff(bd, ad))}"
-        if key not in subj_cache:
-            verdicts = judge_criteria(ds_txt or "", bd, instruction, json.loads(criteria_json), ad,
-                                      model=args.judge_model)
-            subj_cache[key] = bool(verdicts) and all(verdicts)
-        return subj_cache[key]
+        with subj_lock:
+            if key in subj_cache:
+                return subj_cache[key]
+        verdicts = judge_criteria(ds_txt or "", bd, instruction, json.loads(criteria_json), ad,
+                                  model=args.judge_model)
+        res = bool(verdicts) and all(verdicts)
+        with subj_lock:
+            subj_cache[key] = res
+        return res
 
     def checks_reward(completions, before, after, relax, completion_ids=None, **kw):
         """0.7 * pass + 0.3 * no-op-renormalized keep-in/keep-out/lint score where the row has checks, else
         exact/F1 against the reference; an invalid or unclosed-thought completion costs -0.5."""
+        from concurrent.futures import ThreadPoolExecutor as _Pool
+
         checks = kw.get("checks") or [""] * len(before)
         allowed = kw.get("allowed") or [""] * len(before)
         dss = kw.get("design_system") or [None] * len(before)
         instrs = kw.get("instruction") or [""] * len(before)
         crits = kw.get("criteria") or [None] * len(before)
-        out = []
-        for c, tids, b, a, r, ch, al, ds_txt, ins, crit in zip(
+        staged: list = []
+        subj_todo: list[tuple[int, str, str, str | None, str, str | None]] = []
+        for idx, (c, tids, b, a, r, ch, al, ds_txt, ins, crit) in enumerate(zip(
             completions, _ids_iter(completions, completion_ids), before, after, relax, checks, allowed, dss, instrs, crits
-        ):
+        )):
             t = extract_patch(c, tids)
             if not t.strip():
-                out.append(-0.5)
+                staged.append(-0.5)
                 continue
             if ch:
                 g = grade_checks(b, t, ch, al, ds_txt or None)
                 if not g["valid"]:
-                    out.append(-0.5)
+                    staged.append(-0.5)
                     continue
                 ok, n_new = g["pass"], 0
                 extra = 0.0
@@ -309,15 +317,26 @@ def main() -> None:
                         print(f"geometry error: {type(e).__name__}: {e}", flush=True)
                     ok = ok and n_new == 0
                 if ok and args.judge_subjective and '"judge"' in ch:
-                    try:
-                        ok = _subjective_ok(b, t, ds_txt, ins, crit)
-                    except Exception as e:  # noqa: BLE001
-                        print(f"subjective judge error: {type(e).__name__}: {e}", flush=True)
-                out.append(0.7 * float(ok) + 0.3 * g["score"] - 0.05 * min(n_new, 4) - extra)
+                    subj_todo.append((idx, b, t, ds_txt, ins, crit))
+                staged.append((ok, g["score"], n_new, extra))
             else:
                 s_ = score(b, a, t, r)
-                out.append(0.5 * s_.f1 + 0.5 * float(s_.exact) if s_.valid else -0.5)
-        return out
+                staged.append(0.5 * s_.f1 + 0.5 * float(s_.exact) if s_.valid else -0.5)
+        if subj_todo:
+            def _run_subj(item):
+                i, b, t, ds_txt, ins, crit = item
+                try:
+                    return i, _subjective_ok(b, t, ds_txt, ins, crit)
+                except Exception as e:  # noqa: BLE001
+                    print(f"subjective judge error: {type(e).__name__}: {e}", flush=True)
+                    return i, True
+
+            with _Pool(min(8, len(subj_todo))) as pool:
+                for i, subj_ok in pool.map(_run_subj, subj_todo):
+                    ok, sc, n_new, extra = staged[i]
+                    staged[i] = (ok and subj_ok, sc, n_new, extra)
+        return [x if isinstance(x, float) else (0.7 * float(x[0]) + 0.3 * x[1] - 0.05 * min(x[2], 4) - x[3])
+                for x in staged]
 
     def patch_reward(completions, before, after, relax, completion_ids=None, **_):
         return [score(b, a, extract_patch(c, tids), r).reward
@@ -443,7 +462,7 @@ def main() -> None:
         num_train_epochs=args.epochs,
         bf16=torch.cuda.is_available(),
         gradient_checkpointing=not args.unsloth,
-        logging_steps=5,
+        logging_steps=args.logging_steps,
         log_completions=True,
         save_strategy="steps" if args.save_steps > 0 else "no",
         save_steps=args.save_steps if args.save_steps > 0 else 500,

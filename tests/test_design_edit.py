@@ -482,3 +482,38 @@ def test_build_v14_rl_screen_disjoint_and_review_turns():
     assert train_screens.isdisjoint(held_screens)
     assert any(r["turn"] == "review_repair" for r in train)
     assert all(r["design_system"] == ds for r in train + heldout)
+
+
+def test_grade_eval_v2_split_and_paired_ci(tmp_path, monkeypatch, capsys):
+    import json
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import grade_eval_v2
+
+    monkeypatch.setattr(grade_eval_v2, "grade", lambda *a, **kw: [True])
+    before = 'frame#n1 "Page" layout=col\n  text#n2 "Title" text="Old" size=16 color=#111827'
+    ds_file = tmp_path / "ev.jsonl"
+    rows = [
+        {"before": before, "instruction": "Set title to New", "criteria": '["Title says New"]',
+         "design_system": "", "kind": "v3_goal", "split": "dev"},
+        {"before": before, "instruction": "Set title to New", "criteria": '["Title says New"]',
+         "design_system": "", "kind": "v3_goal", "split": "test"},
+    ]
+    ds_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    out_a = tmp_path / "a.json"
+    out_b = tmp_path / "b.json"
+    out_a.write_text(json.dumps({"rows": [{"output": 'set n2 text="New"'}, {"output": ""}]}))
+    out_b.write_text(json.dumps({"rows": [{"output": ""}, {"output": 'set n2 text="New"'}]}))
+
+    monkeypatch.setattr(sys, "argv", [
+        "grade_eval_v2.py", "--dataset", str(ds_file),
+        "--outputs", str(out_a), str(out_b), "--names", "A", "B",
+        "--split", "dev", "--paired-baseline", "A", "--cache", str(tmp_path / "cache.json"),
+    ])
+    grade_eval_v2.main()
+    captured = capsys.readouterr().out
+    assert '"n": 1' in captured
+    assert "B                        pass: -1.000" in captured
+

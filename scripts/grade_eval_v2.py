@@ -76,6 +76,15 @@ def _grade_row(row: dict, output: str, cache: dict, judge: str, note: str = "") 
             "failed: " + "; ".join(c for c, ok in zip(json.loads(row["criteria"]), v) if not ok)[:300]}
 
 
+def _paired_ci(diffs: list[float], n_boot: int = 2000, seed: int = 0) -> tuple[float, float, float]:
+    import random
+
+    rng = random.Random(seed)
+    n = len(diffs)
+    means = sorted(sum(diffs[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_boot))
+    return sum(diffs) / n, means[int(0.025 * n_boot)], means[int(0.975 * n_boot)]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", required=True)
@@ -84,6 +93,10 @@ def main() -> None:
     ap.add_argument("--judge", default=JUDGE)
     ap.add_argument("--cache", default="eval_v2_judge_cache.json")
     ap.add_argument("--save", default=None, help="write per-row grades here (JSON)")
+    ap.add_argument("--split", choices=["all", "dev", "test"], default="all",
+                    help="restrict grading strictly to dev or test rows (default: all)")
+    ap.add_argument("--paired-baseline", default=None,
+                    help="compute paired differences + 95%% bootstrap CIs against this named output")
     ap.add_argument("--show-checks", action="store_true", help="tell the judge the deterministic check result")
     ap.add_argument("--geometry", action="store_true",
                     help="render before/after (Chromium) and report answers that introduce clipping, overlap, text "
@@ -96,13 +109,21 @@ def main() -> None:
     cache = json.loads(Path(args.cache).read_text()) if os.path.exists(args.cache) else {}
     names = args.names or [Path(p).stem for p in args.outputs]
     report = {}
+    all_grades = {}
+
+    def _active(r: dict) -> bool:
+        if r.get("adjudication") == "drop":
+            return False
+        if args.split != "all" and r.get("split") != args.split:
+            return False
+        return True
+
     for name, path in zip(names, args.outputs):
         outs = [r["output"] for r in json.load(open(path))["rows"]]
         assert len(outs) == len(rows), f"{path}: {len(outs)} outputs for {len(rows)} items"
         with ThreadPoolExecutor(16) as pool:
             grades = list(pool.map(lambda i: grade_row(rows[i], outs[i], cache, args.judge, args.show_checks)
-                                   if rows[i].get("adjudication") != "drop" else {"pass": None, "frac": None,
-                                                                                   "why": "dropped"},
+                                   if _active(rows[i]) else {"pass": None, "frac": None, "why": "skipped"},
                                    range(len(rows))))
         Path(args.cache).write_text(json.dumps(cache))
         by = defaultdict(list)
@@ -136,6 +157,7 @@ def main() -> None:
             report[name]["ALL"] |= {
                 "geo_issue_rate": round(sum(bool(g.get("geo_new")) for g in gg) / len(gg), 3),
                 "pass_geo": round(sum(bool(g["pass"]) and not g.get("geo_new") for g in gg) / len(gg), 3)}
+        all_grades[name] = grades
         if args.save:
             Path(args.save.replace(".json", f"_{name}.json")).write_text(json.dumps(grades, indent=1))
         print(name, json.dumps(report[name]["ALL"]), flush=True)
@@ -143,6 +165,26 @@ def main() -> None:
     print(f"\n{'model':28}" + "".join(f"{k[3:] if k.startswith('v2_') else k:>13}" for k in kinds))
     for name, r in report.items():
         print(f"{name:28}" + "".join(f"{r.get(k, {}).get('pass', float('nan')):>13.3f}" for k in kinds))
+    if args.paired_baseline and args.paired_baseline in all_grades:
+        base_g = all_grades[args.paired_baseline]
+        print(f"\nPaired vs {args.paired_baseline} (split={args.split}):")
+        for name, grades in all_grades.items():
+            if name == args.paired_baseline:
+                continue
+            pairs = [(g, b) for g, b in zip(grades, base_g) if g["pass"] is not None and b["pass"] is not None]
+            if not pairs:
+                continue
+            diffs = [float(bool(g["pass"])) - float(bool(b["pass"])) for g, b in pairs]
+            wins = sum(1 for d in diffs if d > 0)
+            losses = sum(1 for d in diffs if d < 0)
+            m, lo, hi = _paired_ci(diffs)
+            line = f"  {name:24} pass: {m:+.3f} [{lo:+.3f}, {hi:+.3f}] (+{wins}/-{losses}, n={len(pairs)})"
+            if args.geometry:
+                gdiffs = [float(bool(g["pass"]) and not g.get("geo_new")) -
+                          float(bool(b["pass"]) and not b.get("geo_new")) for g, b in pairs]
+                gm, glo, ghi = _paired_ci(gdiffs)
+                line += f" | pass_geo: {gm:+.3f} [{glo:+.3f}, {ghi:+.3f}]"
+            print(line)
 
 
 if __name__ == "__main__":
