@@ -136,6 +136,8 @@ def gate(iid):
         return p, errs
     doc, serr, _ = check_screen(p["screen_id"])
     errs += [f"screen: {e}" for e in serr]
+    meta, _ = load_screen(p["screen_id"])
+    ds = render_design_system(sample_design_system(int(meta["ds_seed"]))) if "ds_seed" in meta else None
     before = serialize(doc)
     crit, checks, allowed = p["criteria"], p["checks"], p["allowed"]
     if not crit or "nothing unrelated" not in crit[-1].lower():
@@ -153,7 +155,7 @@ def gate(iid):
         if after is None:
             errs.append(f"{name} {why}")
             continue
-        g = grade_checks(before, patch, checks, allowed)
+        g = grade_checks(before, patch, checks, allowed, ds)
         if not g["pass"]:
             errs.append(f"{name} fails checks: {g['why']}")
     if checks and not any(eval_check(c, doc, doc) is False for c in checks):
@@ -167,7 +169,7 @@ def gate(iid):
         if after is None:
             errs.append(f"trap {k} {why}")
             continue
-        g = grade_checks(before, t["patch"], checks, allowed)
+        g = grade_checks(before, t["patch"], checks, allowed, ds)
         if t.get("caught_by", "checks") == "checks":
             if g["pass"]:
                 errs.append(f"trap {k} passes the checks but is marked caught_by=checks")
@@ -187,8 +189,9 @@ def main():
         print("REJECTED: " + "; ".join(errs) if errs else f"OK ({n} nodes)")
     elif cmd == "try":
         p = json.loads((W / "proposals" / f"{args[0]}.json").read_text())
-        _, text = load_screen(p["screen_id"])
-        print(grade_checks(serialize(parse(text)), args[1], p["checks"], p["allowed"]))
+        meta, text = load_screen(p["screen_id"])
+        ds = render_design_system(sample_design_system(int(meta["ds_seed"]))) if "ds_seed" in meta else None
+        print(grade_checks(serialize(parse(text)), args[1], p["checks"], p["allowed"], ds))
     elif cmd == "save":
         _, errs = gate(args[0])
         print("REJECTED:\n" + "\n".join(errs) if errs else f"OK {args[0]}")

@@ -217,31 +217,85 @@ def parse(text: str) -> Node:
 # Patches
 # ---------------------------------------------------------------------------
 
-_CHANNEL_TOKENS = re.compile(r"<\|(?:message|eot|end|start|channel|return|call)\|>")
+_CHANNEL_TOKENS = re.compile(r"<\|(?:message|eot|end|start|channel|return|call)\|>|<turn\|>|<\|turn>[a-z]*\n?|<(?:eos|bos|pad)>")
 
 
-def strip_fences(text: str) -> str:
+def split_reasoning(
+    text: str,
+    token_ids: list[int] | None = None,
+    *,
+    tokenizer: Any = None,
+    require_closed_think: bool = False,
+) -> tuple[str, str]:
+    """Split a raw model reply into ``(thinking, answer)``.
+
+    * When ``token_ids`` and ``tokenizer`` are provided (e.g. ``completion_ids`` in ``GRPOTrainer``, which decodes
+      ``completions`` with ``skip_special_tokens=True`` and strips Gemma 4's ``<channel|>``), split directly on the
+      closing thought token ID (``<channel|>`` = 101 in Gemma 4, or ``</think>`` in Qwen) so multi-block patches with
+      blank lines are preserved and unclosed thoughts return ``""`` instead of leaking scratchpad lines.
+    * When ``require_closed_think`` is True (thinking mode on models like Qwen whose ``<think>`` opens in the prompt,
+      or Gemma when special tokens were stripped), an answer without a closing thought delimiter returns ``""``.
+    """
+    if token_ids is not None and tokenizer is not None:
+        ids = list(token_ids)
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        for tok_str in ("<channel|>", "</think>"):
+            tid = tokenizer.convert_tokens_to_ids(tok_str)
+            if isinstance(tid, int) and tid >= 0 and tid != unk_id and tid in tokenizer.get_vocab().values():
+                if tid in ids:
+                    cut = len(ids) - 1 - ids[::-1].index(tid)
+                    think_txt = tokenizer.decode(ids[:cut], skip_special_tokens=True).removeprefix("thought").strip()
+                    ans_txt = tokenizer.decode(ids[cut + 1:], skip_special_tokens=True)
+                    return think_txt, strip_fences(ans_txt)
+        if require_closed_think:
+            return text.removeprefix("thought").strip(), ""
+
+    if "<channel|>" in text:  # Gemma 4 thinking: <|channel>thought ... <channel|> answer
+        think_part, _, ans_part = text.rpartition("<channel|>")
+        think_part = think_part.rsplit("<|channel>", 1)[-1].removeprefix("thought").strip()
+        return think_part, strip_fences(ans_part)
+    if "<|channel>" in text:
+        return text.rsplit("<|channel>", 1)[-1].removeprefix("thought").strip(), ""
+    if "</think>" in text:  # Qwen / DeepSeek thinking
+        think_part, _, ans_part = text.rpartition("</think>")
+        think_part = think_part.rsplit("<think>", 1)[-1].strip()
+        return think_part, strip_fences(ans_part)
+    if "<think>" in text:
+        return text.rsplit("<think>", 1)[-1].strip(), ""
+    if "<|content_text|>" in text:  # Inkling-2
+        think_part, _, ans_part = text.rpartition("<|content_text|>")
+        think_part = think_part.rsplit("<|content_thinking|>", 1)[-1].split("<|end_message|>", 1)[0].strip()
+        return think_part, strip_fences(ans_part.split("<|end_message|>", 1)[0])
+    if "<|content_thinking|>" in text:
+        return text.rsplit("<|content_thinking|>", 1)[-1].strip(), ""
+    if require_closed_think:
+        return text.removeprefix("thought").strip(), ""
+    return "", strip_fences(text)
+
+
+def strip_fences(text: str, *, require_closed_think: bool = False) -> str:
     """Extract the patch from raw model output.
 
-    Handles markdown code fences, and channel-style chat formats (e.g. Muse-Glimmer's ATEM format, where a reply
-    may contain a reasoning segment addressed ``to=self`` before the answer addressed ``to=user``): keep only the
-    final ``to=user`` message and drop any leftover channel tokens. Inkling-2's raw output (thinking, then
-    ``<|content_text|>`` answer) keeps only the answer.
+    Handles markdown code fences, Gemma 4 ``<|channel>thought...<channel|>``, Qwen ``<think>...</think>``,
+    Muse-Glimmer ``to=self`` / ``to=user``, Inkling-2 ``<|content_text|>``, and trailing ``<turn|>``/``<eos>`` tokens.
     """
     if "<channel|>" in text:  # Gemma 4 thinking: <|channel>thought ... <channel|> answer
         text = text.rsplit("<channel|>", 1)[1]
     elif "<|channel>" in text:
         return ""  # reasoning ran out of tokens before an answer
-    if "</think>" in text:  # brief-reasoning students (and Qwen-style thinking): keep what follows the reasoning
+    elif "</think>" in text:  # brief-reasoning students (and Qwen-style thinking): keep what follows the reasoning
         text = text.rsplit("</think>", 1)[1]
     elif "<think>" in text:
         return ""  # reasoning ran out of tokens before an answer
-    if "<|content_text|>" in text:  # Inkling-2 format: thinking block, then the answer after <|content_text|>
+    elif "<|content_text|>" in text:  # Inkling-2 format: thinking block, then the answer after <|content_text|>
         text = text.rsplit("<|content_text|>", 1)[1].split("<|end_message|>", 1)[0]
     elif "<|content_thinking|>" in text:
         return ""  # reasoning ran out of tokens before an answer
+    elif require_closed_think:
+        return ""  # thinking was enabled (e.g. Qwen opens <think> in prompt) and never closed
     if "to=user" in text:
         text = text.rsplit("to=user", 1)[1]
+    text = text.split("<turn|>", 1)[0].split("<eos>", 1)[0]
     text = _CHANNEL_TOKENS.sub("\n", text)
     m = re.search(r"```[a-zA-Z]*\n(.*?)```", text, re.S)
     return (m.group(1) if m else text).strip("\n")

@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Rejection sampling: turn sampled thinking traces (sample_traces.py) into reasoning-SFT rows.
 
-For each request, keep one trace (by default the median-length one; see --select) that finished and whose patch is correct: an exact match to the reference
-(rewards.score, incl. relax/alts), or, for rows with deterministic checks (compile_checks.py), a passing grade, so a
-valid alternative to the reference also counts. Requests with no correct trace are dropped (RL can pick them up).
-
-    python scripts/filter_traces.py --dataset user/ds --split train --traces traces.jsonl --out sft_think.jsonl
+Fixes over earlier rounds:
+  * Passes ``design_system`` into ``grade_checks`` in both single-turn and ``--review`` modes.
+  * Supports both Gemma 4 (``<channel|>``) and ``</think>`` reasoning formats via ``split_reasoning``.
+  * Rejects review episodes whose ``review_text`` strips to empty instead of substituting Turn-1 ``s["text"]``.
+  * Caps ``confirmed`` (rubber-stamp) review rows via ``--max-confirm-ratio`` (default 0.25) so Turn-2 review SFT
+    teaches actual error repair rather than 80%+ verbatim confirmation bias, and defaults ``--judge`` to a
+    cross-family model (``openai/gpt-oss-120b``) instead of matching the DeepSeek item writer.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import random
 import re
 import sys
 from pathlib import Path
@@ -19,11 +22,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from design_edit.checks import grade_checks  # noqa: E402
-from design_edit.schema import strip_fences  # noqa: E402
+from design_edit.schema import split_reasoning, strip_fences  # noqa: E402
 
 LEAK = re.compile(r"\bhint\b|private note|\bnote\b says|reference (answer|patch|solution)|given answer|correct answer|i.m ignoring|"
                   r"provided answer|the answer (is )?(given|provided)", re.I)
-KEEP = ("prompt", "before", "after", "kind", "instruction", "orig_instruction", "relax", "alts", "refs")
+KEEP = ("prompt", "before", "after", "kind", "instruction", "orig_instruction", "relax", "alts", "refs", "design_system")
+
+
+def _has_closed_thought(text: str) -> bool:
+    think, ans = split_reasoning(text, require_closed_think=True)
+    return bool(think and ans.strip())
 
 
 def main() -> None:
@@ -36,12 +44,13 @@ def main() -> None:
                     help="for --hint traces: drop any whose text mentions the hint (it is trained without one)")
     ap.add_argument("--max-tokens", type=int, default=4096, help="drop traces longer than this")
     ap.add_argument("--select", choices=["median", "longest", "shortest"], default="median",
-                    help="which correct trace to keep. 'shortest' (used through v13) trains the model to think less, "
-                         "which cost it badly on the harder eval v3")
+                    help="which correct trace to keep. 'shortest' (used through v13) trains the model to think less")
     ap.add_argument("--review", action="store_true",
-                    help="traces from sample_traces.py --review: build two-turn rows (see review_rows)")
-    ap.add_argument("--judge", default="deepseek-ai/DeepSeek-V4.1-Flash",
-                    help="--review: judge for items whose checks include {'judge': ...} criteria")
+                    help="traces from sample_traces.py --review: build balanced two-turn rows (see review_rows)")
+    ap.add_argument("--max-confirm-ratio", type=float, default=0.25,
+                    help="--review: max ratio of rubber-stamp 'confirmed' review rows to 'fixed' review rows")
+    ap.add_argument("--judge", default="openai/gpt-oss-120b",
+                    help="--review: cross-family judge for items whose checks include {'judge': ...} criteria")
     args = ap.parse_args()
     if args.review:
         return review_rows(args)
@@ -60,14 +69,15 @@ def main() -> None:
         good = []
         for s in t["samples"]:
             n_samples += 1
-            ok = s["exact"]
-            if not ok and r.get("checks"):
-                ok = grade_checks(r["before"], strip_fences(s["text"]), r["checks"], r["allowed"])["pass"]
+            _, patch = split_reasoning(s["text"], require_closed_think=True)
+            ok = bool(patch.strip()) and s["exact"]
+            if not ok and patch.strip() and r.get("checks"):
+                ok = grade_checks(r["before"], patch, r["checks"], r["allowed"], r.get("design_system"))["pass"]
             if ok:
                 n_correct += 1
                 if args.reject_hint_leak and LEAK.search(s["text"]):
                     continue
-                if s["finished"] and "<channel|>" in s["text"] and s["tokens"] <= args.max_tokens:
+                if s["finished"] and _has_closed_thought(s["text"]) and s["tokens"] <= args.max_tokens:
                     good.append(s)
         if good:
             good.sort(key=lambda s: s["tokens"])
@@ -82,84 +92,94 @@ def main() -> None:
           f"median kept trace {lengths[len(lengths) // 2] if lengths else 0} tokens -> {args.out}")
 
 
-def _final(s: dict) -> str:
-    """The episode's final answer: the review answer, or the first one if the review came back empty (as at eval)."""
-    rv = s.get("review_text") or ""
-    return rv if strip_fences(rv).strip() else s["text"]
-
-
 def review_rows(args) -> None:
-    """Review episodes -> SFT rows that match eval_model.py --revise-rounds 1 exactly.
-
-    Per prompt, among episodes whose FINAL patch is correct, keep the median-length one (by --select), then write:
-      row B (always): prompt + [assistant: first patch only, user: review message] -> review answer (with thinking)
-      row A (only if the FIRST answer was already correct): prompt -> first answer (with thinking)
-    so the model never trains on a wrong first attempt, and learns both to fix and to confirm on review."""
-    import json as _json
-
+    """Review episodes -> SFT rows that match eval_model.py --revise-rounds 1 without confirmation-bias flooding."""
     from design_edit.revise import review_message
 
     if args.dataset.endswith(".jsonl"):
-        rows = [_json.loads(line) for line in open(args.dataset)]
+        rows = [json.loads(line) for line in open(args.dataset)]
     else:
         from datasets import load_dataset
 
         rows = list(load_dataset(args.dataset, split=args.split))
 
     def correct(r: dict, text: str) -> bool:
-        patch = strip_fences(text).strip()
+        _, patch = split_reasoning(text, require_closed_think=True)
+        patch = patch.strip()
         if not patch or not r.get("checks"):
             return False
         g = grade_checks(r["before"], patch, r["checks"], r["allowed"], r.get("design_system"))
         if not g["pass"]:
             return False
-        if '"judge"' in r["checks"]:  # subjective criteria: ask the judge on the full criteria
+        if '"judge"' in r["checks"]:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from build_eval_v2 import grade
-
             from design_edit.schema import apply_patch, parse
 
             before = parse(r["before"])
-            v = grade(r["design_system"], before, r["instruction"], _json.loads(r["criteria"]),
+            v = grade(r["design_system"], before, r["instruction"], json.loads(r["criteria"]),
                       apply_patch(before, patch), model=args.judge)
             return bool(v) and all(v)
         return True
 
-    out, stats = [], {"prompts": 0, "solved": 0, "fixed": 0, "confirmed": 0, "first_ok": 0, "episodes": 0}
+    first_rows, fixed_review_rows, confirm_review_rows = [], [], []
+    stats = {"prompts": 0, "solved": 0, "fixed": 0, "confirmed": 0, "first_ok": 0, "episodes": 0}
     for line in open(args.traces):
-        t = _json.loads(line)
+        t = json.loads(line)
         r = rows[t["index"]]
         assert r["instruction"] == t["instruction"], "traces and dataset rows are out of order"
         stats["prompts"] += 1
-        good = []
+        good_fixed, good_confirm = [], []
         for s in t["samples"]:
             stats["episodes"] += 1
-            first_ok = s["finished"] and correct(r, s["text"])
+            first_ok = s["finished"] and _has_closed_thought(s["text"]) and correct(r, s["text"])
             stats["first_ok"] += first_ok
-            fin = _final(s)
-            if not s.get("review_finished") or not correct(r, fin):
+            rv = (s.get("review_text") or "").strip()
+            # Never substitute Turn-1 s["text"] when review_text is empty: Turn-2 must have its own closed reasoning+patch.
+            if not s.get("review_finished") or not rv or not _has_closed_thought(rv) or not correct(r, rv):
                 continue
             if s["tokens"] + s.get("review_tokens", 0) > 2 * args.max_tokens:
                 continue
-            good.append({**s, "first_ok": first_ok, "total": s["tokens"] + s.get("review_tokens", 0)})
-        if not good:
+            ep = {**s, "first_ok": first_ok, "total": s["tokens"] + s.get("review_tokens", 0)}
+            (good_confirm if first_ok else good_fixed).append(ep)
+        # Prefer a genuine repair episode when one exists so the dataset captures error recovery; otherwise keep confirm.
+        pool = good_fixed or good_confirm
+        if not pool:
             continue
         stats["solved"] += 1
-        good.sort(key=lambda s: s["total"])
-        best = {"shortest": good[0], "longest": good[-1], "median": good[(len(good) - 1) // 2]}[args.select]
-        stats["confirmed" if best["first_ok"] else "fixed"] += 1
+        pool.sort(key=lambda s: s["total"])
+        best = {"shortest": pool[0], "longest": pool[-1], "median": pool[(len(pool) - 1) // 2]}[args.select]
         keep = {k: r.get(k, "") for k in KEEP}
         prompt = r["prompt"]
         conv = prompt + [{"role": "assistant", "content": strip_fences(best["text"])},
                          {"role": "user", "content": review_message(prompt, best["text"])}]
-        out.append({**keep, "prompt": conv, "turn": "review", "episode": "confirmed" if best["first_ok"] else "fixed",
-                    "completion": [{"role": "assistant", "content": _final(best).strip()}]})
+        rev_row = {**keep, "prompt": conv, "turn": "review",
+                   "episode": "confirmed" if best["first_ok"] else "fixed",
+                   "completion": [{"role": "assistant", "content": best["review_text"].strip()}]}
         if best["first_ok"]:
-            out.append({**keep, "prompt": prompt, "turn": "first", "episode": "confirmed",
-                        "completion": [{"role": "assistant", "content": best["text"].strip()}]})
-    Path(args.out).write_text("".join(_json.dumps(x) + "\n" for x in out))
+            stats["confirmed"] += 1
+            confirm_review_rows.append(rev_row)
+            first_rows.append({**keep, "prompt": prompt, "turn": "first", "episode": "confirmed",
+                               "completion": [{"role": "assistant", "content": best["text"].strip()}]})
+        else:
+            stats["fixed"] += 1
+            fixed_review_rows.append(rev_row)
+            # Also retain a Turn-1 correct trace if another sample on the same prompt succeeded on Turn 1.
+            if good_confirm:
+                good_confirm.sort(key=lambda s: s["tokens"])
+                c_best = good_confirm[(len(good_confirm) - 1) // 2]
+                first_rows.append({**keep, "prompt": prompt, "turn": "first", "episode": "confirmed",
+                                   "completion": [{"role": "assistant", "content": c_best["text"].strip()}]})
+
+    rng = random.Random(0)
+    rng.shuffle(confirm_review_rows)
+    max_confirm = int(len(fixed_review_rows) * args.max_confirm_ratio) if fixed_review_rows else len(confirm_review_rows)
+    kept_confirm = confirm_review_rows[:max_confirm]
+    out = first_rows + fixed_review_rows + kept_confirm
+    Path(args.out).write_text("".join(json.dumps(x) + "\n" for x in out))
     print(f"{stats}; first-answer accuracy {stats['first_ok'] / max(stats['episodes'], 1):.3f}; "
-          f"{len(out)} rows -> {args.out}")
+          f"rows: {len(first_rows)} first + {len(fixed_review_rows)} review-fixed + {len(kept_confirm)} review-confirm "
+          f"= {len(out)} -> {args.out}")
 
 
 if __name__ == "__main__":

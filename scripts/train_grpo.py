@@ -7,33 +7,30 @@
 #     "flash-linear-attention",
 #     "peft>=0.17",
 #     "accelerate>=1.0",
+#     "bitsandbytes>=0.45",
 #     "datasets>=3.0",
 #     "huggingface_hub>=0.34",
 #     "trackio",
 # ]
 # ///
-"""Stage 2: GRPO on top of the SFT model, rewarded by applying each sampled patch.
+"""Stage 2: GRPO on Gemma 4 (or compatible models), rewarded by applying each sampled patch.
 
-For each prompt, the policy samples ``--num-generations`` patches. Each one is applied
-to the design and scored against the reference *effects* (design_edit.rewards):
-  -1          patch doesn't parse/apply
-  F1          over change facts (relaxed for vague requests like "bigger")
-  +0.5        exact result
-  -0.25 each  newly introduced design-lint violation
-GRPO pushes the policy toward the patches that score above their group's mean.
-
-Hard prompts are where RL helps: use --kinds to focus on edit types SFT gets wrong.
-
-    hf jobs uv run --flavor a100-large --timeout 4h --secrets HF_TOKEN \
-        https://huggingface.co/datasets/<user>/design-edits/resolve/main/code/scripts/train_grpo.py \
-        --dataset <user>/design-edits --model <user>/design-edit-sft --output <user>/design-edit-grpo
+Follows Google's gemma-trainer verifiable-rewards recipe:
+  * Keeps ``design_system`` in the dataset columns so ``lint()`` respects each item's own type/spacing/radius scales.
+  * Splits completions into ``(thinking, patch)`` using ``completion_ids`` (Gemma 4 ``<channel|>`` token ID 101, or
+    ``</think>``), preserving blank lines inside multi-part patches and rejecting unclosed thoughts cleanly.
+  * Scopes PEFT ``LoraConfig`` to decoder projections while excluding frozen vision/audio encoders (and MoE routers on
+    ``26B-A4B``, while targeting fused 3D routed expert parameters).
+  * Supports single-GPU 4-bit QLoRA via ``--unsloth`` (``FastVisionModel``) or ``--qlora`` (``BitsAndBytesConfig``).
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -58,8 +55,17 @@ def bootstrap(dataset_repo: str) -> None:
     sys.path.insert(0, str(Path(path) / "code"))
 
 
+def ensure_unsloth() -> None:
+    """Import ``unsloth`` before ``trl``/``transformers``/``peft`` (installing via uv/pip if needed on Jobs)."""
+    if importlib.util.find_spec("unsloth") is None:
+        uv = os.popen("command -v uv").read().strip()
+        cmd = [uv, "pip", "install", "--system", "unsloth"] if uv else [sys.executable, "-m", "pip", "install", "unsloth"]
+        subprocess.run(cmd, check=True)
+    import unsloth  # noqa: F401
+
+
 def copy_processor_files(base: str, output: str) -> None:
-    """Multimodal bases (e.g. Qwen3.8) need their processor configs next to the weights for vLLM to load them."""
+    """Multimodal bases need their processor configs next to the weights for vLLM to load them."""
     from huggingface_hub import HfApi, hf_hub_download
     from huggingface_hub.errors import EntryNotFoundError
 
@@ -75,40 +81,48 @@ def copy_processor_files(base: str, output: str) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", required=True)
-    ap.add_argument("--model", required=True, help="SFT checkpoint (merged)")
+    ap.add_argument("--model", default="google/gemma-4-31B-it", help="Base or SFT checkpoint (default: Gemma 4 31B IT)")
     ap.add_argument("--output", required=True)
-    ap.add_argument("--split", default="train", help="training split (e.g. grpo_train: prompts with reward variance)")
+    ap.add_argument("--split", default="train", help="training split (e.g. train: prompts with reward variance)")
     ap.add_argument("--n-prompts", type=int, default=100_000)
     ap.add_argument("--epochs", type=float, default=1.0)
-    ap.add_argument("--vllm-mem", type=float, default=0.3, help="GPU fraction for colocated vLLM")
+    ap.add_argument("--vllm-mem", type=float, default=0.35, help="GPU fraction for colocated vLLM")
     ap.add_argument("--no-push", action="store_true", help="smoke test: no checkpoints or Hub uploads")
     ap.add_argument("--report-to", default="trackio")
-    ap.add_argument("--max-completion-length", type=int, default=256, help="raise for thinking-on RL")
-    ap.add_argument("--max-model-len", type=int, default=3072, help="vLLM context (prompt + completion)")
-    ap.add_argument("--reward", choices=["reference", "rubric", "visual", "checks"], default="reference",
-                    help="reference: match the labeled edit; rubric: LLM judge on goal prompts (no labels)")
-    ap.add_argument("--judge-model", default="Qwen/Qwen3-235B-A22B-Instruct-2507")
-    ap.add_argument("--beta", type=float, default=0.0,
+    ap.add_argument("--max-completion-length", type=int, default=4096, help="completion token cap (4096 for thinking)")
+    ap.add_argument("--max-model-len", type=int, default=12288, help="vLLM context (prompt + review + completion)")
+    ap.add_argument("--reward", choices=["reference", "rubric", "visual", "checks"], default="checks",
+                    help="checks: deterministic keep-in/keep-out + ds-aware lint; reference: match labeled edit")
+    ap.add_argument("--judge-model", default="openai/gpt-oss-120b",
+                    help="cross-family LLM judge for rubric reward or --judge-subjective criteria")
+    ap.add_argument("--judge-subjective", action="store_true",
+                    help="checks reward: also grade {'judge': ...} criteria via --judge-model so goal items stay in RL")
+    ap.add_argument("--beta", type=float, default=0.01,
                     help="KL coefficient. 0.01-0.02 keeps the policy (incl. its thinking length) near the start model")
     ap.add_argument("--geometry", action="store_true",
                     help="checks reward: render before/after in Chromium (design_edit.geometry) and treat new clipping, "
                          "overlap, text overflow or off-page content as failing; -0.05 per new issue (max 4)")
     ap.add_argument("--uncovered-penalty", type=float, default=0.0,
                     help="checks reward: cost per property change on an existing node that no check mentions "
-                         "(checks.uncovered_changes), capped at 4 changes; e.g. 0.04")
+                         "(checks.uncovered_changes), capped at 4 changes; e.g. 0.03")
     ap.add_argument("--mask-truncated", action="store_true",
                     help="drop completions cut off at --max-completion-length from the loss, so long careful "
-                         "reasoning isn't punished as a wrong answer (rounds through v13 shortened thinking)")
+                         "reasoning isn't punished as a wrong answer")
     ap.add_argument("--visual-judge", default="meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8")
-    ap.add_argument("--reward-version", type=int, default=1,
+    ap.add_argument("--reward-version", type=int, default=2,
                     help="goal reward: 1 = judge + penalties; 2 = + full change list for the judge and teacher refs")
     ap.add_argument("--free-changes", type=int, default=3, help="property changes allowed before the edit-size penalty")
     ap.add_argument("--save-steps", type=int, default=0, help="push LoRA checkpoints every N steps (0 = off)")
     ap.add_argument("--vllm-server", action="store_true",
-                    help="2-GPU mode: vLLM server on GPU 1, training on GPU 0 (for models too big to colocate)")
+                    help="2-GPU mode: vLLM server on GPU 1, training on GPU 0 (for full bf16 models too big to colocate)")
+    ap.add_argument("--unsloth", action="store_true",
+                    help="single-GPU Unsloth FastVisionModel loader (4-bit QLoRA by default unless --no-qlora)")
+    ap.add_argument("--qlora", action="store_true",
+                    help="4-bit NF4 QLoRA (via Unsloth when --unsloth is set, else Hugging Face BitsAndBytesConfig)")
+    ap.add_argument("--no-qlora", action="store_true", help="with --unsloth: load in 16-bit LoRA instead of 4-bit QLoRA")
     ap.add_argument("--no-think", action="store_true", help="enable_thinking=False in the chat template")
     ap.add_argument("--sft-adapter", default=None,
-                    help="start from --model with this LoRA adapter merged in, as <repo>/<subfolder> (e.g. user/sft/adapter)")
+                    help="start from --model with this LoRA adapter merged in, as <repo>/<subfolder>")
     ap.add_argument("--adapter-only", action="store_true",
                     help="push only the RL LoRA adapter (to <output>/adapter), not a merged checkpoint")
     ap.add_argument("--template-kwargs", default=None, help="JSON chat-template kwargs")
@@ -116,33 +130,37 @@ def main() -> None:
     ap.add_argument("--kinds", default="", help="comma-separated edit kinds to train on (default all)")
     ap.add_argument("--num-generations", type=int, default=8)
     ap.add_argument("--lr", type=float, default=1e-5)
+    ap.add_argument("--lr-scheduler", default="cosine", help="LR schedule (gemma-trainer default: cosine)")
+    ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--max-grad-norm", type=float, default=0.5, help="gradient clipping norm (gemma-trainer RL: 0.1-0.5)")
+    ap.add_argument("--optim", default=None, help="optimizer (defaults to adamw_bnb_8bit when bitsandbytes is installed)")
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--batch-size", type=int, default=8)
-    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=16,
+                    help="gradient accumulation steps (batch_size=8, grad_accum=16, num_generations=8 => 16 prompts/step)")
     ap.add_argument("--max-steps", type=int, default=-1)
     ap.add_argument("--vllm", action="store_true", help="use vLLM (colocate) for fast rollouts")
-    ap.add_argument("--n-eval", type=int, default=200)
+    ap.add_argument("--n-eval", type=int, default=0)
     ap.add_argument("--eval-batch", type=int, default=4)
     args = ap.parse_args()
+
+    if args.unsloth:
+        ensure_unsloth()
     bootstrap(args.dataset)
     base_model = args.model
     if args.sft_adapter:
         # Merge in a separate CPU-only process: loading a model here would initialize CUDA with both GPUs visible,
         # before the GPU split below (vLLM server on GPU 1, trainer on GPU 0) can take effect.
-        import subprocess as _sp
-
         code = ("import sys; from design_edit.lora import merge_adapter; "
                 "merge_adapter(sys.argv[1], sys.argv[2], '/tmp/sft_merged')")
         env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
-        _sp.run([sys.executable, "-c", code, args.model, args.sft_adapter], env=env, check=True)
+        subprocess.run([sys.executable, "-c", code, args.model, args.sft_adapter], env=env, check=True)
         args.model = "/tmp/sft_merged"
 
-    import subprocess
     import time
     import urllib.request
 
     if args.reward == "visual" or args.geometry:
-        # The visual reward and --geometry render designs: install Chromium (and its system libraries) into the job image.
         subprocess.run([sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"], check=True)
     server = None
     if args.vllm_server:
@@ -162,13 +180,16 @@ def main() -> None:
             raise RuntimeError("vLLM server did not become healthy in 30 min")
 
     from datasets import load_dataset
-    from peft import LoraConfig
     import torch
-    from transformers import AutoTokenizer
+    from transformers import AutoModelForMultimodalLM, AutoTokenizer
     from trl import GRPOConfig, GRPOTrainer
 
+    from design_edit.checks import grade_checks
     from design_edit.evaluate import evaluate, format_report
-    from design_edit.rewards import score
+    from design_edit.leak import dsl_violations
+    from design_edit.lora import build_bnb_config, build_peft_config, load_unsloth_model, stop_token_ids
+    from design_edit.rewards import new_lint_issues, score
+    from design_edit.schema import PatchError, apply_patch, diff, format_patch, parse, split_reasoning
 
     if Path(args.dataset).is_dir():  # local jsonl dir from build_dataset.py
         ds = load_dataset("json", data_files={s: str(Path(args.dataset) / f"{s}.jsonl") for s in ("train", "test")})
@@ -179,43 +200,82 @@ def main() -> None:
         keep = set(args.kinds.split(","))
         train = train.filter(lambda r: r["kind"] in keep)
     train = train.shuffle(seed=1).select(range(min(args.n_prompts, len(train))))
-    keep_cols = ["prompt", "before", "after", "relax", "kind", "instruction"]
-    if "refs" in train.column_names:  # teacher references for goal prompts (JSON list of "after" docs)
-        keep_cols.append("refs")
-    if "checks" in train.column_names:  # deterministic keep-in/keep-out checks (design_edit.checks)
-        keep_cols += ["checks", "allowed"]
+    keep_cols = [c for c in ("prompt", "before", "after", "relax", "kind", "instruction",
+                             "refs", "checks", "allowed", "design_system", "criteria")
+                 if c in train.column_names]
     train = train.select_columns(keep_cols)
 
-    import re as _re
+    unsloth_proc = None
+    peft_cfg = None
+    model_init_kwargs: dict = {"dtype": torch.bfloat16}
+    if args.unsloth:
+        model_obj, unsloth_proc, tok = load_unsloth_model(
+            args.model,
+            max_seq_length=args.max_model_len,
+            lora_r=args.lora_r,
+            load_in_4bit=not args.no_qlora,
+        )
+        model_init_kwargs = None
+    elif args.qlora:
+        from peft import prepare_model_for_kbit_training
 
-    _OP = _re.compile(r"^(set|unset|delete|move|insert)\s")
+        tok = AutoTokenizer.from_pretrained(args.model)
+        bnb_cfg = build_bnb_config(base_model)
+        model_obj = prepare_model_for_kbit_training(
+            AutoModelForMultimodalLM.from_pretrained(args.model, dtype=torch.bfloat16, quantization_config=bnb_cfg)
+        )
+        peft_cfg = build_peft_config(base_model, r=args.lora_r, dropout=0.0)
+        model_init_kwargs = None
+    else:
+        tok = AutoTokenizer.from_pretrained(args.model)
+        model_obj = args.model
+        peft_cfg = build_peft_config(base_model, r=args.lora_r, dropout=0.0)
 
-    def text_of(c):
-        t = c[0]["content"] if isinstance(c, list) else c
-        if "<channel|>" in t or "</think>" in t or not t.lstrip().startswith("thought"):
-            return t
-        # TRL decodes completions without special tokens, so Gemma's "<|channel>thought ...<channel|>" arrives as
-        # "thought ... <patch>": keep the last contiguous block of patch lines.
-        lines, block = t.splitlines(), []
-        for line in reversed(lines):
-            if _OP.match(line.strip()):
-                block.append(line.strip())
-            elif block:
-                break
-        return "\n".join(reversed(block))
+    thinking_on = not args.no_think
 
-    from design_edit.checks import grade_checks
+    def extract_patch(c, tok_ids=None) -> str:
+        raw = c[0]["content"] if isinstance(c, list) else str(c)
+        _, ans = split_reasoning(raw, token_ids=tok_ids, tokenizer=tok, require_closed_think=thinking_on)
+        return ans
 
-    def checks_reward(completions, before, after, relax, **kw):
+    def _ids_iter(completions, completion_ids):
+        return completion_ids if completion_ids is not None else [None] * len(completions)
+
+    subj_cache: dict[str, bool] = {}
+
+    def _subjective_ok(b: str, patch: str, ds_txt: str | None, instruction: str, criteria_json: str | None) -> bool:
+        if not criteria_json:
+            return True
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from build_eval_v2 import grade as judge_criteria
+
+        bd = parse(b)
+        ad = apply_patch(bd, patch)
+        key = f"{instruction}\0{b}\0{format_patch(diff(bd, ad))}"
+        if key not in subj_cache:
+            verdicts = judge_criteria(ds_txt or "", bd, instruction, json.loads(criteria_json), ad,
+                                      model=args.judge_model)
+            subj_cache[key] = bool(verdicts) and all(verdicts)
+        return subj_cache[key]
+
+    def checks_reward(completions, before, after, relax, completion_ids=None, **kw):
         """0.7 * pass + 0.3 * no-op-renormalized keep-in/keep-out/lint score where the row has checks, else
-        exact/F1 against the reference; an invalid patch costs -0.5."""
-        checks, allowed = kw.get("checks") or [""] * len(before), kw.get("allowed") or [""] * len(before)
-        dss = kw.get("design_system") or [None] * len(before)  # lint follows each item's own design system
+        exact/F1 against the reference; an invalid or unclosed-thought completion costs -0.5."""
+        checks = kw.get("checks") or [""] * len(before)
+        allowed = kw.get("allowed") or [""] * len(before)
+        dss = kw.get("design_system") or [None] * len(before)
+        instrs = kw.get("instruction") or [""] * len(before)
+        crits = kw.get("criteria") or [None] * len(before)
         out = []
-        for c, b, a, r, ch, al, ds in zip(completions, before, after, relax, checks, allowed, dss):
-            t = text_of(c)
+        for c, tids, b, a, r, ch, al, ds_txt, ins, crit in zip(
+            completions, _ids_iter(completions, completion_ids), before, after, relax, checks, allowed, dss, instrs, crits
+        ):
+            t = extract_patch(c, tids)
+            if not t.strip():
+                out.append(-0.5)
+                continue
             if ch:
-                g = grade_checks(b, t, ch, al, ds or None)
+                g = grade_checks(b, t, ch, al, ds_txt or None)
                 if not g["valid"]:
                     out.append(-0.5)
                     continue
@@ -226,61 +286,74 @@ def main() -> None:
                         from design_edit.checks import uncovered_changes
 
                         bd0 = parse(b)
-                        ref_free = set(uncovered_changes(bd0, a, ch)) if a else set()  # the reference's own extras
+                        ref_free = set(uncovered_changes(bd0, a, ch)) if (a and a.strip()) else set()
                         n_unc = len(set(uncovered_changes(bd0, apply_patch(bd0, t), ch)) - ref_free)
                         extra = args.uncovered_penalty * min(n_unc, 4)
                     except Exception:  # noqa: BLE001
                         extra = 0.0
-                if args.geometry:  # rendered layout problems the edit introduced (what designers see go wrong)
+                if args.geometry:
                     try:
                         bd = parse(b)
                         n_new = len(_renderer().new_issues(bd, apply_patch(bd, t)))
-                    except Exception as e:  # noqa: BLE001  a render failure must not kill the step
+                    except Exception as e:  # noqa: BLE001
                         print(f"geometry error: {type(e).__name__}: {e}", flush=True)
                     ok = ok and n_new == 0
-                # mostly pass/fail, a little partial credit: partial credit alone paid for edits that fixed one
-                # instance out of several (plan v14 audit)
+                if ok and args.judge_subjective and '"judge"' in ch:
+                    try:
+                        ok = _subjective_ok(b, t, ds_txt, ins, crit)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"subjective judge error: {type(e).__name__}: {e}", flush=True)
                 out.append(0.7 * float(ok) + 0.3 * g["score"] - 0.05 * min(n_new, 4) - extra)
             else:
                 s_ = score(b, a, t, r)
                 out.append(0.5 * s_.f1 + 0.5 * float(s_.exact) if s_.valid else -0.5)
         return out
 
-    # TRL passes extra dataset columns to reward functions as keyword lists.
-    def patch_reward(completions, before, after, relax, **_):
-        return [score(b, a, text_of(c), r).reward for c, b, a, r in zip(completions, before, after, relax)]
+    def patch_reward(completions, before, after, relax, completion_ids=None, **_):
+        return [score(b, a, extract_patch(c, tids), r).reward
+                for c, tids, b, a, r in zip(completions, _ids_iter(completions, completion_ids), before, after, relax)]
 
-    def valid_reward(completions, before, after, relax, **_):
-        """Logged separately so validity is visible; small weight keeps outputs well-formed."""
-        return [1.0 if score(b, a, text_of(c), r).valid else 0.0
-                for c, b, a, r in zip(completions, before, after, relax)]
+    def valid_reward(completions, before, completion_ids=None, **_):
+        """Observability metric (weight 0.0 in GRPOConfig so 0/k groups never reinforce wrong patches)."""
+        vals = []
+        for c, tids, b in zip(completions, _ids_iter(completions, completion_ids), before):
+            t = extract_patch(c, tids)
+            if not t.strip():
+                vals.append(0.0)
+                continue
+            try:
+                bd = parse(b)
+                ad = apply_patch(bd, t)
+                vals.append(1.0 if not dsl_violations(bd, ad) else 0.0)
+            except (PatchError, ValueError, KeyError, IndexError):
+                vals.append(0.0)
+        return vals
 
     from concurrent.futures import ThreadPoolExecutor
+    import threading
 
+    from design_edit.goal_reward import goal_reward
     from design_edit.judge import judge_pass
-    from design_edit.rewards import change_facts, lint, placement_violations
-    from design_edit.schema import PatchError, apply_patch, diff, format_patch, parse
 
     judge_stats = {"pass": 0, "fail": 0, "unreachable": 0}
 
-    def _rubric_one(before_text, instruction, completion):
+    def _rubric_one(before_text, instruction, ds_txt, completion):
+        if not completion.strip():
+            return -1.0
         doc = parse(before_text)
         try:
             after_doc = apply_patch(doc, completion)
         except (PatchError, ValueError, KeyError, IndexError):
             return -1.0
+        if dsl_violations(doc, after_doc):
+            return -1.0
         canon = format_patch(diff(doc, after_doc)) if after_doc["id"] == doc["id"] else ""
         if not canon:
             return 0.0
-        new_lint = len(set(lint(after_doc)) - set(lint(doc)))
+        new_lint = len(new_lint_issues(doc, after_doc, ds_txt))
         verdict = judge_pass(instruction, before_text, canon, args.judge_model)
         judge_stats["unreachable" if verdict is None else ("pass" if verdict else "fail")] += 1
         return (1.0 if verdict else 0.0) - 0.25 * new_lint
-
-    import threading
-
-    from design_edit.visual_judge import DIMENSIONS
-    from design_edit.visual_judge import judge as visual_judge
 
     _tl = threading.local()
 
@@ -292,71 +365,76 @@ def main() -> None:
 
     visual_stats = {"judged": 0, "unreachable": 0}
 
-    from design_edit.goal_reward import goal_reward
-
-    def _visual_one(before_text, after_text, relax_text, instruction, completion, refs_text="[]"):
-        """Reference-matched prompts keep the reference score; goal prompts get the label-free goal reward."""
-        if after_text != before_text:  # has a reference edit
+    def _visual_one(before_text, after_text, relax_text, instruction, ds_txt, completion, refs_text="[]"):
+        if not completion.strip():
+            return -1.0
+        if after_text and after_text != before_text:
             return score(before_text, after_text, completion, relax_text).reward
         refs = json.loads(refs_text) if refs_text else []
         res = goal_reward(before_text, instruction, completion, judge_model=args.visual_judge, renderer=_renderer(),
-                          free_changes=args.free_changes, version=args.reward_version, refs=refs)
+                          free_changes=args.free_changes, version=args.reward_version, refs=refs, ds_text=ds_txt)
         if res["valid"] and res["verdict"] is None and not res["judge_reachable"]:
             visual_stats["unreachable"] += 1
         elif res["verdict"] is not None:
             visual_stats["judged"] += 1
         return res["reward"]
 
-    # One pool for the whole run: each worker thread keeps its own Chromium (thread-local Renderer).
-    # A fresh pool per call leaked a browser per thread per step and hung the run at step 3.
     visual_pool = ThreadPoolExecutor(8)
 
-    def visual_reward(completions, before, after, relax, instruction, **kw):
+    def visual_reward(completions, before, after, relax, instruction, completion_ids=None, **kw):
         refs = kw.get("refs") or ["[]"] * len(before)
+        dss = kw.get("design_system") or [None] * len(before)
+        patches = [extract_patch(c, tids) for c, tids in zip(completions, _ids_iter(completions, completion_ids))]
         futs = [visual_pool.submit(_visual_one, *x)
-                for x in zip(before, after, relax, instruction, [text_of(c) for c in completions], refs)]
+                for x in zip(before, after, relax, instruction, dss, patches, refs)]
         out = []
         for f in futs:
             try:
                 out.append(f.result(timeout=300))
-            except Exception as e:  # a stuck render or judge call must never stall training
+            except Exception as e:  # noqa: BLE001
                 visual_stats["unreachable"] += 1
                 print(f"visual reward error: {type(e).__name__}: {e}", flush=True)
                 out.append(0.0)
         print(f"visual judge stats: {visual_stats}", flush=True)
         return out
 
-    def rubric_reward(completions, before, instruction, **_):
-        """Label-free reward for goal prompts: judge verdict on the applied change, minus new lint."""
+    def rubric_reward(completions, before, instruction, completion_ids=None, **kw):
+        dss = kw.get("design_system") or [None] * len(before)
+        patches = [extract_patch(c, tids) for c, tids in zip(completions, _ids_iter(completions, completion_ids))]
         with ThreadPoolExecutor(32) as pool:
-            out = list(pool.map(lambda x: _rubric_one(*x),
-                                zip(before, instruction, [text_of(c) for c in completions])))
+            out = list(pool.map(lambda x: _rubric_one(*x), zip(before, instruction, dss, patches)))
         if sum(judge_stats.values()) % 256 < len(out):
             print(f"judge stats: {judge_stats}", flush=True)
         return out
 
+    optim_name = args.optim or ("adamw_bnb_8bit" if importlib.util.find_spec("bitsandbytes") else "adamw_torch")
+    tkw = {"enable_thinking": thinking_on}
+    if args.template_kwargs:
+        tkw.update(json.loads(args.template_kwargs))
+
     config = GRPOConfig(
         output_dir="grpo-out",
         learning_rate=args.lr,
-        lr_scheduler_type="constant_with_warmup",
+        lr_scheduler_type=args.lr_scheduler,
         warmup_steps=0.05,
+        weight_decay=args.weight_decay,
+        max_grad_norm=args.max_grad_norm,
+        optim=optim_name,
         per_device_train_batch_size=args.batch_size,
         gradient_accumulation_steps=args.grad_accum,
         num_generations=args.num_generations,
         max_completion_length=args.max_completion_length,
         temperature=1.0,
-        beta=args.beta,                # 0 = no KL term; rely on the clipped objective
+        beta=args.beta,
         loss_type="dapo",
         mask_truncated_completions=args.mask_truncated,
-        reward_weights=[1.0, 0.1],
+        reward_weights=[1.0, 0.0],
         max_steps=args.max_steps,
         num_train_epochs=args.epochs,
-        bf16=True,
-        gradient_checkpointing=True,
+        bf16=torch.cuda.is_available(),
+        gradient_checkpointing=not args.unsloth,
         logging_steps=5,
         log_completions=True,
-        # Mid-run LoRA checkpoints (pushed to <output>-ckpt) only with --save-steps and without Trackio:
-        # with Trackio, Hub checkpoint pushes trigger a static-Space sync that fails for private repos.
         save_strategy="steps" if args.save_steps > 0 else "no",
         save_steps=args.save_steps if args.save_steps > 0 else 500,
         save_total_limit=None,
@@ -364,11 +442,10 @@ def main() -> None:
         hub_model_id=f"{args.output}-ckpt",
         hub_private_repo=True,
         hub_strategy="all_checkpoints",
-        use_vllm=args.vllm or args.vllm_server,
+        use_vllm=args.vllm_server or (args.vllm and not args.unsloth),
         vllm_mode="server" if args.vllm_server else "colocate",
-        chat_template_kwargs=({"enable_thinking": False} if args.no_think else {})
-        | (json.loads(args.template_kwargs) if args.template_kwargs else {}) or None,
-        model_init_kwargs={"dtype": torch.bfloat16},
+        chat_template_kwargs=tkw,
+        **({"model_init_kwargs": model_init_kwargs} if model_init_kwargs is not None else {}),
         vllm_gpu_memory_utilization=args.vllm_mem,
         vllm_max_model_length=args.max_model_len,
         report_to=args.report_to,
@@ -376,42 +453,52 @@ def main() -> None:
         run_name=f"grpo-{args.output.split('/')[-1]}",
     )
     trainer = GRPOTrainer(
-        model=args.model,
-        processing_class=AutoTokenizer.from_pretrained(args.model),  # text-only, even for multimodal checkpoints
+        model=model_obj,
+        processing_class=tok,
         reward_funcs=[{"rubric": rubric_reward, "visual": visual_reward, "checks": checks_reward}.get(args.reward, patch_reward),
                       valid_reward],
         train_dataset=train,
         args=config,
-        peft_config=LoraConfig(r=args.lora_r, lora_alpha=2 * args.lora_r, target_modules="all-linear",
-                               task_type="CAUSAL_LM"),
+        peft_config=peft_cfg,
     )
     trainer.train()
     if args.adapter_only:
         trainer.model.save_pretrained("rl_adapter")
-        if os.path.isdir("/data"):  # job volume: keeps the adapter even if the Hub upload fails
+        if os.path.isdir("/data"):
             import shutil
             shutil.copytree("rl_adapter", f"/data/{args.output.replace('/', '__')}/adapter", dirs_exist_ok=True)
         if not args.no_push:
             from huggingface_hub import create_repo, upload_folder
             create_repo(args.output, private=True, exist_ok=True)
-            # The PEFT model card names the local merged base, which the Hub rejects as metadata.
             upload_folder(repo_id=args.output, folder_path="rl_adapter", path_in_repo="adapter",
                           ignore_patterns=["README.md"])
             print(f"pushed RL adapter to https://huggingface.co/{args.output}/tree/main/adapter "
                   f"(apply on top of {base_model} + {args.sft_adapter})")
         if server is not None:
             server.terminate()
-        os._exit(0)  # vLLM server / NCCL threads can keep the process alive
+        os._exit(0)
+    if args.unsloth and hasattr(trainer.model, "save_pretrained_merged"):
+        trainer.model.save_pretrained_merged("merged_out", unsloth_proc or tok, save_method="merged_16bit")
+        if not args.no_push:
+            from huggingface_hub import create_repo, upload_folder
+            create_repo(args.output, private=True, exist_ok=True)
+            upload_folder(repo_id=args.output, folder_path="merged_out")
+            copy_processor_files(base_model, args.output)
+        if server is not None:
+            server.terminate()
+        return
     model = trainer.model.merge_and_unload()
     if not args.no_push:
         model.push_to_hub(args.output, private=True)
         trainer.processing_class.push_to_hub(args.output, private=True)
-        copy_processor_files(args.model, args.output)
+        copy_processor_files(base_model, args.output)
 
-    import torch
+    if args.n_eval <= 0:
+        print("skipping in-script eval (--n-eval 0)")
+        return
 
-    tok = trainer.processing_class
     tok.padding_side = "left"
+    eos_ids = stop_token_ids(tok)
     model.eval()
     model.config.use_cache = True
     trainer.optimizer = None
@@ -423,17 +510,12 @@ def main() -> None:
 
     @torch.no_grad()
     def generate(prompts):
-        texts = [tok.apply_chat_template(p, tokenize=False, add_generation_prompt=True,
-                                         **({"enable_thinking": False} if args.no_think else {}),
-                                         **(json.loads(args.template_kwargs) if args.template_kwargs else {}))
-                 for p in prompts]
+        texts = [tok.apply_chat_template(p, tokenize=False, add_generation_prompt=True, **tkw) for p in prompts]
         enc = tok(texts, return_tensors="pt", padding=True).to(model.device)
-        out = model.generate(**enc, max_new_tokens=256, do_sample=False, pad_token_id=tok.pad_token_id)
-        return tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+        out = model.generate(**enc, max_new_tokens=args.max_completion_length, do_sample=False,
+                             pad_token_id=tok.pad_token_id, eos_token_id=eos_ids or tok.eos_token_id)
+        return tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=False)
 
-    if args.n_eval <= 0:  # large models: skip the slow HF-generate eval; use eval_model.py --vllm instead
-        print("skipping in-script eval (--n-eval 0)")
-        return
     test = ds["test"].select(range(min(args.n_eval, len(ds["test"]))))
     result = evaluate(test, generate, batch_size=args.eval_batch)
     print(format_report(result))

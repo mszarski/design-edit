@@ -145,7 +145,7 @@ CHECKLIST = ("Before writing the patch, think it through: (1) restate what the r
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", required=True)
-    ap.add_argument("--model", required=True)
+    ap.add_argument("--model", default="google/gemma-4-31B-it")
     ap.add_argument("--splits", default="test")
     ap.add_argument("--n", type=int, default=None, help="max rows per split")
     ap.add_argument("--batch", type=int, default=16)
@@ -157,14 +157,14 @@ def main() -> None:
                     help="upload eval JSONs here (prefixed by the model name) instead of to the model repo, e.g. for a third-party model")
     ap.add_argument("--multimodal", action="store_true",
                     help="transformers path for models that only load as AutoModelForMultimodalLM + AutoProcessor")
-    ap.add_argument("--max-new-tokens", type=int, default=320)
-    ap.add_argument("--max-model-len", type=int, default=4096, help="vLLM context (raise for reasoning runs)")
+    ap.add_argument("--max-new-tokens", type=int, default=4096)
+    ap.add_argument("--max-model-len", type=int, default=12288, help="vLLM context (fits large screens + review round)")
     ap.add_argument("--revise-rounds", type=int, default=0,
                     help="after answering, show the model the applied result and let it revise (vLLM path)")
     ap.add_argument("--vote", type=int, default=0,
                     help="sample this many answers (temperature 0.8) and keep the one most samples agree on (vLLM)")
     ap.add_argument("--keep-special-tokens", action="store_true",
-                    help="decode special tokens (needed to split Gemma 4 thinking from the answer)")
+                    help="decode special tokens (auto-enabled when thinking is active so Gemma <channel|> stays separable)")
     ap.add_argument("--first-image", action="store_true",
                     help="the first turn also shows a screenshot of the ORIGINAL design (before any edit)")
     ap.add_argument("--completeness-check", action="store_true",
@@ -182,7 +182,7 @@ def main() -> None:
     args = ap.parse_args()
     global ARGS
     ARGS = args
-    if args.review_image or args.first_image or args.completeness_check:  # render screenshots in the job: install Chromium and its system libraries
+    if args.review_image or args.first_image or args.completeness_check:
         import subprocess
 
         subprocess.run([sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"], check=True)
@@ -190,11 +190,10 @@ def main() -> None:
 
     out_repo, out_prefix, model_path = args.model, (args.tag + "/" if args.tag else ""), args.model
     if args.adapter:
-        # Merge on CPU and save locally, so the GPU is free for vLLM afterwards.
         from design_edit.lora import merge_adapter
 
         model_path = merge_adapter(args.model, args.adapter, "/tmp/merged_model")
-        repo, sub = args.adapter.split(",")[-1].strip().rsplit("/", 1)  # results go next to the last adapter
+        repo, sub = args.adapter.split(",")[-1].strip().rsplit("/", 1)
         out_repo, out_prefix = repo, sub + "/" + out_prefix
 
     import torch
@@ -203,71 +202,73 @@ def main() -> None:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from design_edit.evaluate import evaluate, format_report
-    from design_edit.schema import strip_fences
+    from design_edit.lora import stop_token_ids
+    from design_edit.schema import split_reasoning, strip_fences
 
-    tkw = {"enable_thinking": False} if args.no_think else {}
+    tkw = {"enable_thinking": not args.no_think}
     if args.template_kwargs:
         tkw.update(json.loads(args.template_kwargs))
+    thinking_on = bool(tkw.get("enable_thinking", not args.no_think))
+    keep_special = args.keep_special_tokens or thinking_on
 
     if args.vllm:
-        os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")  # no nvcc on the Jobs image
+        os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
         from vllm import LLM, SamplingParams
 
         llm = LLM(model=model_path, dtype="bfloat16", max_model_len=args.max_model_len, gpu_memory_utilization=0.9,
                   limit_mm_per_prompt={"image": 3 if (args.review_image or args.first_image or args.completeness_check) else 0})
-        # Keep special tokens so channel-style reasoning (Gemma 4 thinking) stays separable from the answer.
         params = SamplingParams(temperature=0.0, max_tokens=args.max_new_tokens,
-                                skip_special_tokens=not args.keep_special_tokens)
+                                skip_special_tokens=not keep_special)
 
         def generate(prompts):
             if args.first_image:
                 prompts = [with_first_image(p) for p in prompts]
             if args.system_suffix == "checklist":
                 args.system_suffix = CHECKLIST
-            if args.system_suffix:  # extra instruction appended to the system message (inference-time prompt test)
+            if args.system_suffix:
                 prompts = [[{**m, "content": m["content"] + "\n\n" + args.system_suffix} if m["role"] == "system"
                             else m for m in p] for p in prompts]
-            if args.vote > 1:  # self-consistency over the applied results (design_edit.vote)
+            if args.vote > 1:
                 from design_edit.revise import _design_of
                 from design_edit.vote import vote
 
                 vparams = SamplingParams(n=args.vote, temperature=0.8, top_p=0.95, max_tokens=args.max_new_tokens,
-                                         skip_special_tokens=not args.keep_special_tokens, seed=0)
+                                         skip_special_tokens=not keep_special, seed=0)
                 outs = llm.chat(prompts, vparams, chat_template_kwargs=tkw, use_tqdm=False)
                 texts = []
                 for p, o in zip(prompts, outs):
-                    cands = [c.text for c in o.outputs]
+                    cands = [c.text if (c.finish_reason == "stop" or not thinking_on) else "" for c in o.outputs]
                     design = _design_of(p)
                     texts.append(cands[vote(design, cands)] if design else cands[0])
             else:
                 outs = llm.chat(prompts, params, chat_template_kwargs=tkw, use_tqdm=False)
-                texts = [o.outputs[0].text for o in outs]
+                # Guard Turn 1 against truncated reasoning (same failure mode as Turn 2 when <think> opens in prompt).
+                texts = [o.outputs[0].text if (o.outputs[0].finish_reason == "stop" or not thinking_on) else ""
+                         for o in outs]
             if not getattr(generate, "_shown", False):
                 generate._shown = True
                 for t in texts[:2]:
                     print("raw output sample:", repr(t[:200]), flush=True)
             for _ in range(args.revise_rounds):  # propose -> apply -> review -> revise
-                from design_edit.revise import review_message
-
-                convs = [p + [{"role": "assistant", "content": strip_fences(t)},
+                convs = [p + [{"role": "assistant", "content": strip_fences(t, require_closed_think=thinking_on)},
                               {"role": "user", "content": review_content(p, t)}] for p, t in zip(prompts, texts)]
                 outs = llm.chat(convs, params, chat_template_kwargs=tkw, use_tqdm=False)
-                # a review that hit the token limit has no finished answer (Qwen's template opens <think> in the
-                # prompt, so its cut-off reasoning has no tag to strip): treat it as empty and keep the previous answer
                 revised = [o.outputs[0].text if o.outputs[0].finish_reason == "stop" else "" for o in outs]
-                # a revision that comes back empty (e.g. reasoning ran out of tokens) keeps the previous answer
-                texts = [r if strip_fences(r).strip() else t for r, t in zip(revised, texts)]
+                texts = [r if strip_fences(r, require_closed_think=thinking_on).strip() else t
+                         for r, t in zip(revised, texts)]
             if args.completeness_check:
-                convs = [p + [{"role": "assistant", "content": strip_fences(t)},
+                convs = [p + [{"role": "assistant", "content": strip_fences(t, require_closed_think=thinking_on)},
                               {"role": "user", "content": completeness_content(p, t)}] for p, t in zip(prompts, texts)]
                 outs = llm.chat(convs, params, chat_template_kwargs=tkw, use_tqdm=False)
                 added = 0
                 for k, o in enumerate(outs):
-                    new = strip_fences(o.outputs[0].text).strip()
-                    old_lines = [x.strip() for x in strip_fences(texts[k]).strip().splitlines() if x.strip()]
+                    if o.outputs[0].finish_reason != "stop" and thinking_on:
+                        continue
+                    new = strip_fences(o.outputs[0].text, require_closed_think=thinking_on).strip()
+                    old_lines = [x.strip() for x in strip_fences(texts[k], require_closed_think=thinking_on).strip().splitlines() if x.strip()]
                     new_lines = {x.strip() for x in new.splitlines() if x.strip()}
                     if new and old_lines and all(x in new_lines for x in old_lines) and len(new_lines) > len(old_lines):
-                        texts[k] = o.outputs[0].text  # strictly adds lines
+                        texts[k] = o.outputs[0].text
                         added += 1
                 print(f"completeness check added lines to {added}/{len(texts)} answers", flush=True)
             return texts
@@ -275,8 +276,9 @@ def main() -> None:
         from transformers import AutoModelForMultimodalLM, AutoProcessor
 
         proc = AutoProcessor.from_pretrained(model_path)
-        tok = getattr(proc, "tokenizer", proc)  # some repos ship only a tokenizer
+        tok = getattr(proc, "tokenizer", proc)
         tok.padding_side = "left"
+        eos_ids = stop_token_ids(tok)
         model = AutoModelForMultimodalLM.from_pretrained(model_path, device_map="auto").eval()
         print("loaded", type(model).__name__, "dtype", next(model.parameters()).dtype, flush=True)
 
@@ -285,25 +287,27 @@ def main() -> None:
             texts = [proc.apply_chat_template(p, tokenize=False, add_generation_prompt=True, **tkw) for p in prompts]
             enc = tok(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(model.device)
             out = model.generate(**enc, max_new_tokens=args.max_new_tokens, do_sample=False,
-                                 pad_token_id=tok.pad_token_id)
+                                 pad_token_id=tok.pad_token_id, eos_token_id=eos_ids or tok.eos_token_id)
             raw = tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=False)
             if not getattr(generate, "_shown", False):
                 generate._shown = True
                 print("prompt tail:", repr(texts[0][-300:]), flush=True)
                 for t in raw[:3]:
                     print("raw output sample:", repr(t[:600]), flush=True)
-            return raw  # strip_fences keeps only the answer segment
+            return raw
     else:
         tok = AutoTokenizer.from_pretrained(model_path)
         tok.padding_side = "left"
+        eos_ids = stop_token_ids(tok)
         model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.bfloat16, device_map="auto").eval()
 
         @torch.no_grad()
         def generate(prompts):
             texts = [tok.apply_chat_template(p, tokenize=False, add_generation_prompt=True, **tkw) for p in prompts]
             enc = tok(texts, return_tensors="pt", padding=True).to(model.device)
-            out = model.generate(**enc, max_new_tokens=320, do_sample=False, pad_token_id=tok.pad_token_id)
-            return tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+            out = model.generate(**enc, max_new_tokens=args.max_new_tokens, do_sample=False,
+                                 pad_token_id=tok.pad_token_id, eos_token_id=eos_ids or tok.eos_token_id)
+            return tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=not keep_special)
 
     overall = {}
     for split in args.splits.split(","):
@@ -313,13 +317,13 @@ def main() -> None:
         result = evaluate(ds, generate, batch_size=args.batch)
         print(f"\n=== {split} (n={len(ds)}) ===\n{format_report(result)}", flush=True)
         overall[split] = result["overall"]
-        # length statistics: shrinking thinking or patches across training rounds is an early warning (eval v3)
         outs = [r.get("output", "") for r in result.get("rows", [])]
         if outs:
-            think = sorted(len(o.rsplit("<channel|>", 1)[0].split()) if "<channel|>" in o else 0 for o in outs)
-            lines = sorted(len(o.rsplit("<channel|>", 1)[-1].strip().splitlines()) for o in outs)
+            splits = [split_reasoning(o, require_closed_think=thinking_on) for o in outs]
+            think = sorted(len(th.split()) for th, _ in splits)
+            lines = sorted(len(ans.strip().splitlines()) for _, ans in splits)
             overall[split] |= {"think_words_median": think[len(think) // 2], "patch_lines_median": lines[len(lines) // 2],
-                               "empty": sum(1 for o in outs if not o.rsplit("<channel|>", 1)[-1].strip())}
+                               "empty": sum(1 for _, ans in splits if not ans.strip())}
         path = f"eval_{split}.json"
         Path(path).write_text(json.dumps(result, indent=1))
         if not args.no_push:
@@ -329,7 +333,6 @@ def main() -> None:
             else:
                 upload_file(path_or_fileobj=path, path_in_repo=out_prefix + path, repo_id=out_repo)
     print("\nSUMMARY " + json.dumps(overall))
-    # vLLM engine processes can keep the job alive after all results are uploaded; exit hard.
     sys.stdout.flush()
     os._exit(0)
 

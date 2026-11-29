@@ -21,7 +21,7 @@ import json
 from typing import Any
 
 from .leak import dsl_violations
-from .rewards import lint
+from .rewards import new_lint_issues
 from .schema import Node, PatchError, apply_patch, index_nodes, parse, walk
 
 _OPS = ("eq", "ne", "in", "lt", "gt", "le", "ge", "contains", "changed", "unchanged", "absent", "present")
@@ -206,26 +206,52 @@ def _in_subtree(root: Node, anc_id: str, nid: str) -> bool:
     return any(n["id"] == nid for n, _ in walk(idx[anc_id][0]))
 
 
-def keep_out(before: Node, after: Node, allowed: list[str]) -> tuple[float, list[str]]:
+def _new_node_parents(before_idx: dict[str, tuple[Node, Node | None]], checks: list[dict] | None) -> set[str]:
+    """Container IDs explicitly authorized by ``new_node`` checks (via ``parent`` or sibling ``after``/``before``)."""
+    parents: set[str] = set()
+
+    def visit(c: Any) -> None:
+        if not isinstance(c, dict):
+            return
+        for k in ("any", "all"):
+            for x in c.get(k) or []:
+                visit(x)
+        if "new_node" in c:
+            spec = c["new_node"] if isinstance(c["new_node"], dict) else {}
+            if isinstance(spec.get("parent"), str):
+                parents.add(spec["parent"])
+            for sib_key in ("after", "before"):
+                sib = c.get(sib_key)
+                if isinstance(sib, str) and sib in before_idx and before_idx[sib][1] is not None:
+                    parents.add(before_idx[sib][1]["id"])
+
+    for ch in checks or []:
+        visit(ch)
+    return parents
+
+
+def keep_out(before: Node, after: Node, allowed: list[str], checks: list[dict] | None = None) -> tuple[float, list[str]]:
     """1.0 when nothing outside ``allowed`` changed; each outside change costs a third."""
     b, a = index_nodes(before), index_nodes(after)
-    allowed = {x if isinstance(x, str) else str((x or {}).get("id", x)) for x in allowed}  # tolerate {"id": ...}
+    allowed_ids = {x if isinstance(x, str) else str((x or {}).get("id", x)) for x in allowed}  # tolerate {"id": ...}
+    insert_ok = allowed_ids | _new_node_parents(b, checks)
     bad = []
     for nid, (n, parent) in b.items():
-        if nid in allowed:
-            continue
-        if nid not in a:
-            bad.append(f"{nid} deleted")
-            continue
-        m, mp = a[nid]
-        if n["props"] != m["props"]:
-            bad.append(f"{nid} props changed")
-        if (parent or {}).get("id") != (mp or {}).get("id"):
-            bad.append(f"{nid} moved")
-        kids_b = [c["id"] for c in n["children"]]
-        kids_a = [c["id"] for c in m["children"] if c["id"] in b]
-        if [k for k in kids_b if k in a] != kids_a:
-            bad.append(f"{nid} children reordered")
+        if nid not in allowed_ids:
+            if nid not in a:
+                bad.append(f"{nid} deleted")
+                continue
+            m, mp = a[nid]
+            if n["props"] != m["props"]:
+                bad.append(f"{nid} props changed")
+            if (parent or {}).get("id") != (mp or {}).get("id"):
+                bad.append(f"{nid} moved")
+            kids_b = [c["id"] for c in n["children"]]
+            kids_a = [c["id"] for c in m["children"] if c["id"] in b]
+            if [k for k in kids_b if k in a] != kids_a:
+                bad.append(f"{nid} children reordered")
+            if nid not in insert_ok and any(c["id"] not in b for c in m["children"]):
+                bad.append(f"{nid} new child inserted")
     return max(0.0, 1 - len(bad) / 3), bad
 
 
@@ -233,8 +259,8 @@ def _raw(before: Node, after: Node, checks: list[dict], allowed: list[str], ds: 
     det = [(c, eval_check(c, before, after)) for c in checks]
     det = [(c, v) for c, v in det if v is not None]
     kin = sum(v for _, v in det) / len(det) if det else 1.0
-    kout, bad = keep_out(before, after, allowed)
-    nolint = 0.0 if set(lint(after, ds)) - set(lint(before, ds)) else 1.0
+    kout, bad = keep_out(before, after, allowed, checks)
+    nolint = 0.0 if new_lint_issues(before, after, ds) else 1.0
     return 0.6 * kin + 0.3 * kout + 0.1 * nolint, kin, kout, [c for c, v in det if not v] + bad
 
 

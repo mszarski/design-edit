@@ -59,11 +59,16 @@ def hard_rows(work: Path, gated: bool = False) -> list[dict]:
 
 
 def main():
+    import random
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--hard", nargs="*", default=[])
     ap.add_argument("--hard-gated", nargs="*", default=[],
                     help="work dirs whose gate-passed (not yet reviewed) items to include, from gated.txt")
     ap.add_argument("--concrete", default=None)
+    ap.add_argument("--max-concrete-ratio", type=float, default=1.0,
+                    help="max ratio of easy v2 concrete rows to hard v3-style rows (0 = unlimited; default 1.0 prevents "
+                         "~60-word easy traces from dominating >85%% of SFT updates and compressing thinking)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--push", default=None)
     a = ap.parse_args()
@@ -73,14 +78,20 @@ def main():
     for w in a.hard_gated:
         rows += hard_rows(Path(w).resolve(), gated=True)
     n_hard = len(rows)
+    concrete = []
     for line in open(a.concrete) if a.concrete else []:
         r = json.loads(line)
         if r.get("v22") not in ("keep", "fix") or r["kind"] == "v2_goal" or '"judge"' in r.get("checks", ""):
             continue
-        rows.append({**{k: r.get(k, "") for k in COLS}, "source": "concrete:v11-real", "item_id": f"real{r['_i']}"})
+        concrete.append({**{k: r.get(k, "") for k in COLS}, "source": "concrete:v11-real", "item_id": f"real{r['_i']}"})
+    if a.max_concrete_ratio > 0 and n_hard > 0 and len(concrete) > int(n_hard * a.max_concrete_ratio):
+        rng = random.Random(0)
+        rng.shuffle(concrete)
+        concrete = concrete[: int(n_hard * a.max_concrete_ratio)]
+    rows += concrete
     rows = [{k: r.get(k, "") for k in COLS} for r in rows]
     Path(a.out).write_text("".join(json.dumps(r) + "\n" for r in rows))
-    print(f"{n_hard} hard + {len(rows) - n_hard} concrete = {len(rows)} -> {a.out}")
+    print(f"{n_hard} hard + {len(concrete)} concrete = {len(rows)} -> {a.out}")
     print(Counter(r["kind"] for r in rows))
     if a.push:
         from datasets import Dataset

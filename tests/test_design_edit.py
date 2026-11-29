@@ -348,3 +348,137 @@ def test_unquoted_number_label_matches_text_check():
     a = apply_patch(b, "set n2 text=40")
     assert eval_check({"node": "n2", "prop": "text", "eq": "40"}, b, a) is True
     assert eval_check({"node": "n2", "prop": "text", "in": ["40", "41"]}, b, a) is True
+
+
+def test_split_reasoning_token_ids_blank_lines_and_unclosed_thoughts():
+    from design_edit.schema import split_reasoning, strip_fences
+
+    class DummyGemmaTok:
+        unk_token_id = 3
+
+        def get_vocab(self):
+            return {"<channel|>": 101, "<turn|>": 106}
+
+        def convert_tokens_to_ids(self, t):
+            return self.get_vocab().get(t, 3)
+
+        def decode(self, ids, skip_special_tokens=True):
+            table = {10: "thought\ncheck n2 and n3\nset n2 size=99", 101: "", 20: "set n2 size=18\n\n// second group\nset n3 size=16"}
+            return "".join(table.get(i, "") for i in ids)
+
+    tok = DummyGemmaTok()
+    # Closed Gemma thought with blank line + comment inside multi-part patch: both ops preserved!
+    th, ans = split_reasoning("thought\ncheck n2 and n3\nset n2 size=99set n2 size=18\n\n// second group\nset n3 size=16",
+                              token_ids=[10, 101, 20], tokenizer=tok, require_closed_think=True)
+    assert "check n2 and n3" in th
+    assert ans == "set n2 size=18\n\n// second group\nset n3 size=16"
+
+    # Unclosed Gemma thought containing a scratchpad op: returns empty answer instead of leaking set n2 size=99!
+    th_cut, ans_cut = split_reasoning("thought\ncheck n2 and n3\nset n2 size=99",
+                                      token_ids=[10], tokenizer=tok, require_closed_think=True)
+    assert ans_cut == "" and "set n2 size=99" in th_cut
+
+    # Qwen prompt-opened <think>: unclosed reasoning (even with a fenced draft inside) returns empty when thinking is on.
+    assert strip_fences("Let me draft:\n```patch\nset n2 size=20\n```\nWait, check n3...", require_closed_think=True) == ""
+    th_q, ans_q = split_reasoning("The title is n2.\n</think>\nset n2 size=20<turn|><pad>", require_closed_think=True)
+    assert th_q == "The title is n2." and ans_q == "set n2 size=20"
+
+
+def test_keep_out_catches_disallowed_inserts_and_allows_checked_parents():
+    from design_edit.checks import grade_checks
+
+    before = ('frame#n1 "Page" layout=col\n'
+              '  frame#n2 "Header" layout=row\n'
+              '    text#n3 "Title" text="Home" size=20\n'
+              '  frame#n4 "Footer" layout=row\n'
+              '    text#n5 "Copy" text="2026" size=12')
+    checks = [{"node": "n3", "prop": "text", "eq": "Dashboard"}]
+    # Hallucinating a new child under disallowed Footer (n4) must fail keep_out!
+    bad = grade_checks(before, 'set n3 text="Dashboard"\ninsert n4 1 text#n9 "Extra" text="Hi" size=12', checks, ["n3"])
+    assert not bad["pass"] and bad["keep_out"] < 1.0 and "n4 new child inserted" in bad["why"]
+
+    # When a new_node check explicitly targets sibling after="n5" (parent n4), inserting under n4 is permitted.
+    checks_ins = [{"new_node": {"type": "text", "text_contains": "Terms"}, "after": "n5"}]
+    ok = grade_checks(before, 'insert n4 1 text#n9 "Terms" text="Terms" size=12', checks_ins, [])
+    assert ok["pass"] and ok["keep_out"] == 1.0
+
+
+def test_pattern_copy_lint_exemption_and_empty_after_score():
+    from design_edit.rewards import new_lint_issues, score
+    from design_edit.schema import apply_patch, parse
+
+    ds = "Type scale (size/weight): heading 24/700, body 14/400. Spacing scale: 4, 8, 16, 24. Corner radius: 12 (pills 999)."
+    before = parse('frame#n1 "List" layout=col gap=16\n'
+                   '  frame#n2 "Card A" layout=col pad=12 radius=6 fill=#FFFFFF\n'
+                   '    text#n3 "Label A" text="One" size=15 color=#111827')
+    # Copying Card A's existing off-system radius=6, pad=12, size=15 onto a new Card B is exempt under Rule 6.
+    copied = apply_patch(before, 'insert n1 1 frame#n10 "Card B" layout=col pad=12 radius=6 fill=#FFFFFF\n'
+                                 'insert n10 0 text#n11 "Label B" text="Two" size=15 color=#111827')
+    assert new_lint_issues(before, copied, ds) == set()
+
+    # Inventing a brand-new off-system radius=5 and odd pad="7 15" on a new node IS flagged.
+    invented = apply_patch(before, 'insert n1 1 frame#n10 "Card B" layout=col pad="7 15" radius=5 fill=#FFFFFF')
+    assert {"radius:n10", "spacing:n10:pad"} <= new_lint_issues(before, invented, ds)
+
+    # Empty `after` on unlabeled prompts must not crash score().
+    s = score(before, "", "set n3 size=14")
+    assert s.valid and not s.exact
+
+
+def test_lora_config_gemma_dense_and_moe(monkeypatch):
+    import sys
+    import types
+    from design_edit import lora
+
+    class FakeLoraConfig:
+        def __init__(self, **kw):
+            self.kw = kw
+
+    monkeypatch.setitem(sys.modules, "peft", types.SimpleNamespace(LoraConfig=FakeLoraConfig))
+    dense = lora.build_peft_config("google/gemma-4-31B-it", r=32)
+    assert dense.kw["target_modules"] == lora.DECODER_LINEAR_TARGETS
+    assert "vision_tower" in dense.kw["exclude_modules"]
+    assert "target_parameters" not in dense.kw
+
+    moe = lora.build_peft_config("google/gemma-4-26B-A4B-it", r=16)
+    assert moe.kw["target_parameters"] == ["experts.gate_up_proj", "experts.down_proj"]
+    assert "router" in moe.kw["exclude_modules"]
+
+    with pytest.raises(ValueError, match="unsloth"):
+        lora.build_bnb_config("google/gemma-4-26B-A4B-it")
+
+
+def test_build_v14_rl_screen_disjoint_and_review_turns():
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from build_v14_rl import build_rl_splits
+
+    before = 'frame#n1 "Page" layout=col\n  text#n2 "Title" text="Old" size=16 color=#111827'
+    ds = "Type scale (size/weight): body 16/400. Spacing scale: 8, 16. Corner radius: 8."
+    rows, traces = [], []
+    for i in range(6):
+        prompt = [{"role": "system", "content": "sys"},
+                  {"role": "user", "content": f"Design system:\n{ds}\n\nDesign:\n{before}\n\nRequest: Set title to New"}]
+        rows.append({
+            "prompt": prompt, "before": before, "after": before.replace('"Old"', '"New"'),
+            "relax": "[]", "kind": "v3_multi_step", "instruction": "Set title to New",
+            "checks": '[{"node": "n2", "prop": "text", "eq": "New"}]', "allowed": '["n2"]',
+            "criteria": '["Title says New", "Nothing unrelated to the request changes."]',
+            "design_system": ds, "screen": f"scr_{i // 2}", "item_id": f"it_{i}",
+        })
+        traces.append({
+            "index": i,
+            "samples": [
+                {"text": '<|channel>thought\nok<channel|>set n2 text="New"', "finished": True},
+                {"text": '<|channel>thought\nwrong<channel|>set n2 size=20', "finished": True},
+            ],
+        })
+
+    train, heldout = build_rl_splits(rows, traces, n_heldout=2, include_review_turns=True, review_ratio=0.5, seed=7)
+    train_screens = {r["screen"] for r in train}
+    held_screens = {r["screen"] for r in heldout}
+    assert train_screens.isdisjoint(held_screens)
+    assert any(r["turn"] == "review_repair" for r in train)
+    assert all(r["design_system"] == ds for r in train + heldout)

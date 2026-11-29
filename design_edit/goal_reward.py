@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .rewards import change_facts, fact_f1, lint, placement_violations
+from .rewards import change_facts, fact_f1, new_lint_issues, placement_violations
 from .schema import Node, PatchError, apply_patch, diff, format_patch, index_nodes, parse
 from .visual_judge import DIMENSIONS, judge as visual_judge
 
@@ -83,7 +83,8 @@ def focus_node(before: Node, after: Node) -> str | None:
 
 
 def goal_reward(before_text: str, instruction: str, completion: str, *, judge_model: str, renderer,
-                free_changes: int = 3, version: int = 1, refs: list[str] | None = None) -> dict[str, Any]:
+                free_changes: int = 3, version: int = 1, refs: list[str] | None = None,
+                ds_text: str | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {"reward": 0.0, "valid": False, "verdict": None, "penalty": 0.0, "ref_f1": None,
                            "judge_reachable": True}
     doc = parse(before_text)
@@ -96,7 +97,7 @@ def goal_reward(before_text: str, instruction: str, completion: str, *, judge_mo
     canon = format_patch(diff(doc, after_doc)) if after_doc["id"] == doc["id"] else ""
     if not canon:
         return out
-    penalty = 0.25 * (len(set(lint(after_doc)) - set(lint(doc))) + len(renderer.new_issues(doc, after_doc)))
+    penalty = 0.25 * (len(new_lint_issues(doc, after_doc, ds_text)) + len(renderer.new_issues(doc, after_doc)))
     # Edit-size penalty: goal edits rarely need more than a few property changes.
     penalty += 0.1 * max(0, len(change_facts(doc, after_doc)) - free_changes)
     # Structural placement: "below X" / "above X" / "underneath it" must be honoured exactly.

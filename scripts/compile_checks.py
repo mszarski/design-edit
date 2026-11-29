@@ -93,8 +93,8 @@ def _compile_one(row: dict) -> dict:
         except (json.JSONDecodeError, KeyError, TypeError, AssertionError):
             feedback = "\n\nYour previous reply was not valid JSON of the required shape."
             continue
-        ref = grade_checks(row["before"], patch, checks, allowed)
-        noop = grade_checks(row["before"], "", checks, allowed)
+        ref = grade_checks(row["before"], patch, checks, allowed, row.get("design_system"))
+        noop = grade_checks(row["before"], "", checks, allowed, row.get("design_system"))
         before = parse(row["before"])
         from design_edit.checks import eval_check
 

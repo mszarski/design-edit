@@ -179,6 +179,14 @@ def ds_allowances(ds_text: str | None) -> tuple[set[int], set[str]]:
     return sizes, colors
 
 
+def _spacing_vals(v: Any) -> list[int | float]:
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return [v]
+    if isinstance(v, str):
+        return [int(x) for x in v.split() if x.isdigit()]
+    return []
+
+
 def lint(doc: Node, ds_text: str | None = None) -> list[str]:
     """Design-rule violations: things a designer would flag in review.
 
@@ -201,11 +209,10 @@ def lint(doc: Node, ds_text: str | None = None) -> list[str]:
             if p.get("size") not in g.TYPE_SCALE and p.get("size") not in sizes:
                 issues.append(f"type_scale:{node['id']}")
         for key in ("gap", "pad"):
-            v = p.get(key)
-            if isinstance(v, (int, float)) and v % 2 != 0:
+            vals = _spacing_vals(p.get(key))
+            if any(x % 2 != 0 for x in vals):
                 issues.append(f"spacing:{node['id']}:{key}")
-            elif scale and v is not None:  # the item's own spacing scale (e.g. no 12 or 20 on 4/8/16/24/32/48)
-                vals = [v] if isinstance(v, (int, float)) else [int(x) for x in str(v).split() if x.isdigit()]
+            elif scale and vals:  # the item's own spacing scale (e.g. no 12 or 20 on 4/8/16/24/32/48)
                 if any(x not in scale and x != 0 for x in vals):
                     issues.append(f"spacing_scale:{node['id']}:{key}")
         r_ = p.get("radius")
@@ -216,6 +223,72 @@ def lint(doc: Node, ds_text: str | None = None) -> list[str]:
 
     rec(doc, "#FFFFFF")
     return issues
+
+
+def _color_bg_pairs(doc: Node) -> set[tuple[str, str]]:
+    pairs: set[tuple[str, str]] = set()
+
+    def rec(node: Node, bg: str) -> None:
+        p = node["props"]
+        fill = p.get("fill", bg) if node["type"] in ("frame", "rect") else bg
+        if node["type"] == "text" and isinstance(p.get("color"), str):
+            pairs.add((p["color"].upper(), bg.upper()))
+        for c in node["children"]:
+            rec(c, fill if isinstance(fill, str) else bg)
+
+    rec(doc, "#FFFFFF")
+    return pairs
+
+
+def new_lint_issues(before: Node, after: Node, ds_text: str | None = None) -> set[str]:
+    """Lint violations added by editing ``before`` into ``after``.
+
+    Per CONVENTIONS.md Rule 6, when copying or duplicating an existing element (``pattern_copy`` / ``duplicate``),
+    matching that element's existing values is valid even if off-system. Because ``lint()`` keys violations by
+    ``node['id']``, newly inserted nodes whose size/radius/spacing/color-pair merely matches a value already present in
+    ``before`` are exempt rather than flagged under their new ID.
+    """
+    added = set(lint(after, ds_text)) - set(lint(before, ds_text))
+    if not added:
+        return added
+    b_ids = {n["id"] for n, _ in walk(before)}
+    a_idx = index_nodes(after)
+    b_sizes = {n["props"].get("size") for n, _ in walk(before) if n["type"] == "text"}
+    b_radii = {n["props"].get("radius") for n, _ in walk(before) if "radius" in n["props"]}
+    b_spacings = {x for n, _ in walk(before) for k in ("gap", "pad") for x in _spacing_vals(n["props"].get(k))}
+    b_pairs = _color_bg_pairs(before)
+
+    after_bgs: dict[str, str] = {}
+
+    def map_bg(node: Node, bg: str) -> None:
+        p = node["props"]
+        fill = p.get("fill", bg) if node["type"] in ("frame", "rect") else bg
+        after_bgs[node["id"]] = bg
+        for c in node["children"]:
+            map_bg(c, fill if isinstance(fill, str) else bg)
+
+    map_bg(after, "#FFFFFF")
+    kept: set[str] = set()
+    for iss in added:
+        parts = iss.split(":")
+        kind, nid = parts[0], parts[1]
+        if nid in b_ids or nid not in a_idx:
+            kept.add(iss)
+            continue
+        np = a_idx[nid][0]["props"]
+        if kind == "type_scale" and np.get("size") in b_sizes:
+            continue
+        if kind == "radius" and np.get("radius") in b_radii:
+            continue
+        if kind in ("spacing", "spacing_scale") and len(parts) == 3:
+            vals = _spacing_vals(np.get(parts[2]))
+            if vals and all(x in b_spacings for x in vals):
+                continue
+        if kind == "contrast" and isinstance(np.get("color"), str):
+            if (np["color"].upper(), after_bgs.get(nid, "#FFFFFF").upper()) in b_pairs:
+                continue
+        kept.add(iss)
+    return kept
 
 
 # ---------------------------------------------------------------------------
@@ -250,13 +323,16 @@ def score(before: Node | str, after: Node | str, patch_text: str,
         pred_facts = change_facts(before, pred_doc)
     except (PatchError, ValueError, KeyError, IndexError) as e:
         return Score(False, 0.0, 0.0, 0.0, False, 0, -1.0, str(e))
+    if isinstance(after, str) and not after.strip() and not alts:
+        new_l = len(new_lint_issues(before, pred_doc))
+        return Score(True, 0.0, 0.0, 0.0, False, new_l, -0.25 * new_l)
     best: Score | None = None
     for ref, ref_relax in [(after, relax)] + [(a["after"], a.get("relax", [])) for a in alts]:
         ref = parse(ref) if isinstance(ref, str) else ref
         gold = change_facts(before, ref)
         p, r, f1 = fact_f1(gold, pred_facts, before, ref_relax)
         exact = f1 == 1.0 and len(pred_facts) == len(gold)
-        new_lint = max(0, len(set(lint(pred_doc)) - set(lint(ref))))
+        new_lint = max(0, len(new_lint_issues(before, pred_doc) - set(lint(ref))))
         cand = Score(True, p, r, f1, exact, new_lint, f1 + (0.5 if exact else 0.0) - 0.25 * new_lint)
         if best is None or cand.reward > best.reward:
             best = cand

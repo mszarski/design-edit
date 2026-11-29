@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from design_edit.checks import grade_checks  # noqa: E402
 from design_edit.geometry import Renderer  # noqa: E402
-from design_edit.schema import apply_patch, parse, strip_fences  # noqa: E402
+from design_edit.schema import apply_patch, parse, split_reasoning  # noqa: E402
 
 
 def main() -> None:
@@ -32,6 +32,7 @@ def main() -> None:
     ap.add_argument("--dataset", required=True)
     ap.add_argument("--split", default="heldout")
     ap.add_argument("--traces", nargs="+", required=True)
+    ap.add_argument("--no-think", action="store_true")
     a = ap.parse_args()
     from datasets import load_dataset
 
@@ -50,8 +51,9 @@ def main() -> None:
                 solved = 0
                 for s in t["samples"]:
                     n += 1
-                    think.append(len(s["text"].rsplit("<channel|>", 1)[0].split()))
-                    p = strip_fences(s["text"]).strip()
+                    th_txt, patch = split_reasoning(s["text"], require_closed_think=not a.no_think)
+                    think.append(len(th_txt.split()))
+                    p = patch.strip()
                     if not p or not s.get("finished", True):
                         continue
                     g = grade_checks(r["before"], p, r["checks"], r["allowed"], r.get("design_system"))

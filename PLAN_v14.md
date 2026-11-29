@@ -281,6 +281,42 @@ clipping, sibling overlap, text overflow and off-page content.
   Median text length is 1,298 words; this counts the whole reply, since Qwen has no Gemma channel tag.
   * **Pilot gates:** held-out ≥ 0.805 (+4); median words within 25% (974–1,623); eval v3 dev with review ≥ 0.920.
 
+## v14.1 Audit: Switch Back to Gemma 4 (`gemma-trainer` + Unsloth QLoRA + Two-Turn Review RL)
+A full code and statistical audit uncovered why v14 SFT and the Gemma RL pilot regressed — and why the switch to Qwen was a measurement artifact:
+
+1. **Why Gemma 4 31B is the better base model:** The `0.823 vs 0.642` (+18) gap was measured on `design-edits-v14-rl`'s held-out split, which was explicitly conditioned on *items plain Gemma failed at least once* (excluding all 902 items Gemma solved 8/8). On unbiased **eval v3 + 1 review round**, **plain Gemma 4 31B leads Qwen (`0.874` vs `0.846` overall, and `0.851` vs `0.770` on test: +8.1 pts)** at **40% of the reasoning token budget** and ~0% 8k-context truncations.
+2. **Silent bugs fixed in code:**
+   * `scripts/train_grpo.py`: `select_columns()` previously dropped `"design_system"`, so `checks_reward` always passed `ds=None` to `grade_checks` — disabling every design-system lint allowance and spacing/radius check from commits `e151099` and `56a88e9`. Fixed (and `design_system` threaded through `eval_v3/tool.py`, `compile_checks.py`, `filter_traces.py`, and `build_v12.py`).
+   * `design_edit/schema.py` & `scripts/train_grpo.py`: `split_reasoning()` now splits GRPO rollouts on `completion_ids` (`<channel|>` token ID `101` for Gemma 4, or `</think>`), preserving multi-block patches with blank lines and returning `""` on unclosed thoughts instead of scoring scratchpad lines or cut-off `<think>` traces. `eval_model.py` also guards Turn 1 on `finish_reason == "stop"` and auto-retains special tokens when thinking is active.
+   * `design_edit/checks.py` & `design_edit/rewards.py`: `keep_out()` now flags new children inserted into disallowed frames; `new_lint_issues()` exempts newly inserted `pattern_copy` / `duplicate` nodes whose values match pre-existing screen elements (CONVENTIONS Rule 6); `valid_reward` weight is set to `0.0` (observability-only) so `0/k` groups never reinforce wrong patches.
+   * `scripts/filter_traces.py` & `scripts/build_v14_train.py`: fixed `_final()` Turn-1 substitution bug, capped easy concrete rows (`--max-concrete-ratio 1.0`), capped rubber-stamp `confirmed` review rows (`--max-confirm-ratio 0.25`), and switched `--judge` to cross-family `openai/gpt-oss-120b`.
+3. **`gemma-trainer` & Unsloth QLoRA (`design_edit/lora.py`):**
+   * Scoped PEFT `LoraConfig` to the 7 decoder linear projections with `exclude_modules` skipping frozen `vision_tower`/`audio_tower` layers (and freezing `.*router.*` while targeting `experts.gate_up_proj` & `experts.down_proj` on `google/gemma-4-26B-A4B-it` MoE).
+   * Applied `gemma-trainer` RL settings: `lr_scheduler_type="cosine"`, `weight_decay=0.01`, `max_grad_norm=0.5`, `optim="adamw_bnb_8bit"`, 16 prompts/step (`grad_accum=16`), and `<turn|>` stop tokens.
+   * Added `--unsloth` (4-bit QLoRA via `FastVisionModel`) and `--qlora` (`BitsAndBytesConfig` NF4) to both `train_sft.py` and `train_grpo.py`.
+4. **Two-turn review in RL (`scripts/build_v14_rl.py`):** Builds screen-disjoint `train` / `heldout` splits combining Turn-1 `sometimes-solved` prompts with Turn-2 `review-and-repair` prompts built from flawed Turn-1 samples (`review_message`), plus optional `--include-judge-items` + `--judge-subjective` so `goal` items stay represented.
+
+### Running v14.1 on Gemma 4
+```bash
+# 1. Build Turn-1 + Turn-2 review RL dataset from Gemma k=8 samples (on expanded hard + Flash2 pool)
+python scripts/build_v14_rl.py --dataset v14_pool.jsonl --traces gemma_pool_k8.jsonl \
+    --out-dir data/v14_rl_gemma --geometry --include-judge-items --push mszarski/design-edits-v14-rl-gemma
+
+# 2A. Single-GPU Unsloth 4-bit QLoRA GRPO (fits on 1x H100/H200 80GB)
+hf jobs uv run --flavor h200 --timeout 6h --secrets HF_TOKEN scripts/train_grpo.py \
+    --dataset mszarski/design-edits-v14-rl-gemma --model google/gemma-4-31B-it \
+    --output mszarski/design-edit-grpo-gemma-v14 --unsloth --reward checks --geometry \
+    --judge-subjective --uncovered-penalty 0.03 --mask-truncated --beta 0.01 \
+    --save-steps 25 --max-steps 100 --adapter-only --report-to none
+
+# 2B. Or 2x H200 fast vLLM-server + Unsloth/QLoRA or bf16 GRPO
+hf jobs uv run --flavor 2xh200 --timeout 4h --secrets HF_TOKEN scripts/train_grpo.py \
+    --dataset mszarski/design-edits-v14-rl-gemma --model google/gemma-4-31B-it \
+    --output mszarski/design-edit-grpo-gemma-v14 --vllm-server --qlora --reward checks --geometry \
+    --judge-subjective --uncovered-penalty 0.03 --mask-truncated --beta 0.01 \
+    --save-steps 25 --max-steps 100 --adapter-only --report-to none
+```
+
 ## Why design-system audits keep failing (Opus analysis of the 15 eval-v3 audit items)
 * **Pass counts:** Gemma + review 13/15, plain Gemma 13/15, v14 SFT 11/15, RL pilot 10/15, Qwen 10/15.
 * **The 18 failures:**
