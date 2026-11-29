@@ -57,6 +57,10 @@ def review_content(prompt: list, output: str):
     from design_edit.revise import _design_of, review_message
 
     text = review_message(prompt, output)
+    if getattr(ARGS, "strict_review_scope", False):
+        text += ("\n\nImportant: do not fix or polish anything else you notice on the screen — pre-existing "
+                 "details or off-system values that the request did not ask about must stay untouched; remove "
+                 "any unrequested changes from your patch.")
     if not ARGS.review_image:
         return text
     import base64
@@ -174,6 +178,8 @@ def main() -> None:
     ap.add_argument("--review-image", action="store_true",
                     help="review rounds also show the rendered result: a screenshot of the edited design and a 2x "
                          "close-up of the edited area (Chromium), so the model can see what its patch looks like")
+    ap.add_argument("--strict-review-scope", action="store_true",
+                    help="remind Turn-2 text review not to modify pre-existing off-system elements outside request scope")
     ap.add_argument("--system-suffix", default="",
                     help="text appended to the system prompt (vLLM path); 'checklist' = the built-in CHECKLIST")
     ap.add_argument("--tag", default="", help="subfolder for the result files, e.g. 'think' (keeps runs apart)")

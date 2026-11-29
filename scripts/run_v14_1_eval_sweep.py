@@ -289,6 +289,10 @@ def main() -> None:
     ap.add_argument("--model", default="google/gemma-4-31B-it")
     ap.add_argument("--judge", default="deepseek-ai/DeepSeek-V4.1-Flash")
     ap.add_argument("--checkpoints", default="10,20,30,40")
+    ap.add_argument("--base-adapter", default="",
+                    help="optional base adapter prefix '<repo>/<subpath>' stacked before continuation checkpoints")
+    ap.add_argument("--ck-offset", type=int, default=0,
+                    help="step offset added to checkpoint labels for continuation runs (e.g. 20 => ck10 becomes ck30)")
     ap.add_argument("--poll-seconds", type=int, default=60)
     ap.add_argument("--state-file", default="data/evals/v14_1_sweep_state.json")
     ap.add_argument("--report-file", default="data/evals/v14_1_sweep_report.md")
@@ -309,6 +313,7 @@ def main() -> None:
 
     if state_path.exists():
         state = json.loads(state_path.read_text())
+        state["train_job_id"] = args.train_job_id
     else:
         state = {"train_job_id": args.train_job_id, "checkpoints": {}, "recoveries": 0}
     last_hf_sig = ""
@@ -357,12 +362,27 @@ def main() -> None:
             state["ev22_base_dev"] = p.stdout.strip()
             save_state()
 
+    def _offset_metrics(rows: list[dict]) -> list[dict]:
+        if not args.ck_offset:
+            return rows
+        ep_off = args.ck_offset * (4.0 / 436.0)
+        out = []
+        for r in rows:
+            c = dict(r)
+            if "epoch" in c:
+                try:
+                    c["epoch"] = round(float(c["epoch"]) + ep_off, 5)
+                except Exception:  # noqa: BLE001
+                    pass
+            out.append(c)
+        return out
+
     while True:
         # 1. Inspect training job
         t_info = inspect_job(state["train_job_id"])
         t_stage = job_stage(t_info)
         state["train_stage"] = t_stage
-        metrics = fetch_train_metrics(state["train_job_id"])
+        metrics = _offset_metrics(fetch_train_metrics(state["train_job_id"]))
         state["train_metrics"] = merge_metrics(state.get("train_metrics", []), metrics)
 
         # 2. Check checkpoint repo (read-only while training is running)
@@ -372,15 +392,18 @@ def main() -> None:
             ckpt_files = set()
 
         ts_cks = sorted(int(m.group(1)) for f in ckpt_files if (m := re.match(r"checkpoint-(\d+)/trainer_state\.json$", f)))
-        if ts_cks and state.get("last_ts_ck") != ts_cks[-1]:
+        ts_tag = f"{args.ckpt_repo}:{ts_cks[-1]}" if ts_cks else ""
+        if ts_cks and state.get("last_ts_ck") != ts_tag:
             try:
                 from huggingface_hub import hf_hub_download
 
                 ts_p = hf_hub_download(args.ckpt_repo, f"checkpoint-{ts_cks[-1]}/trainer_state.json", token=load_hf_token())
-                hist = [{k: round(v, 5) if isinstance(v, float) else v for k, v in h.items()}
-                        for h in json.load(open(ts_p)).get("log_history", []) if "loss" in h]
+                hist = _offset_metrics([
+                    {k: round(v, 5) if isinstance(v, float) else v for k, v in h.items()}
+                    for h in json.load(open(ts_p)).get("log_history", []) if "loss" in h
+                ])
                 state["train_metrics"] = merge_metrics(hist, state.get("train_metrics", []))
-                state["last_ts_ck"] = ts_cks[-1]
+                state["last_ts_ck"] = ts_tag
             except Exception:  # noqa: BLE001
                 pass
 
@@ -393,18 +416,19 @@ def main() -> None:
                 pass
 
         for ck in target_cks:
-            ck_label = f"ck{ck}"
+            ck_label = f"ck{ck + args.ck_offset}"
             sub = f"checkpoint-{ck}"
             ready_in_ckpt = (f"{sub}/adapter_model.safetensors" in ckpt_files and f"{sub}/adapter_config.json" in ckpt_files)
-            adapter_spec = f"{args.ckpt_repo}/{sub}"
+            raw_spec = f"{args.ckpt_repo}/{sub}"
             if not ready_in_ckpt and ck == max(target_cks) and t_stage == "COMPLETED":
                 try:
                     final_files = set(api.list_repo_files(args.final_repo))
                     if "adapter/adapter_model.safetensors" in final_files:
                         ready_in_ckpt = True
-                        adapter_spec = f"{args.final_repo}/adapter"
+                        raw_spec = f"{args.final_repo}/adapter"
                 except Exception:  # noqa: BLE001
                     pass
+            adapter_spec = f"{args.base_adapter},{raw_spec}" if args.base_adapter else raw_spec
             if ready_in_ckpt and ck_label not in state["checkpoints"]:
                 print(f"[sweep] Launching eval jobs for {ck_label} ({adapter_spec})...", flush=True)
                 state["checkpoints"][ck_label] = launch_checkpoint_evals(
@@ -420,6 +444,11 @@ def main() -> None:
             if rem_steps > 0:
                 state["recoveries"] = state.get("recoveries", 0) + 1
                 rec_out = f"{args.final_repo}-r{state['recoveries']}"
+                new_base = f"{args.ckpt_repo}/checkpoint-{last_ck}" if last_ck > 0 else ""
+                if args.base_adapter and new_base:
+                    new_base = f"{args.base_adapter},{new_base}"
+                elif args.base_adapter:
+                    new_base = args.base_adapter
                 rec_args = [
                     "--dataset", args.rl_dataset, "--split", "train",
                     "--model", args.model, "--output", rec_out,
@@ -432,19 +461,24 @@ def main() -> None:
                     "--logging-steps", "2", "--save-steps", "10", "--max-steps", str(rem_steps),
                     "--n-eval", "0", "--adapter-only", "--report-to", "none",
                 ]
-                if last_ck > 0:
-                    rec_args += ["--sft-adapter", f"{args.ckpt_repo}/checkpoint-{last_ck}"]
+                if new_base:
+                    rec_args += ["--sft-adapter", new_base]
                 new_id = launch_detached_uv_job(
                     name=f"v14-1-grpo-gemma-r{state['recoveries']}",
                     flavor="h200x2", timeout="8h", script="scripts/train_grpo.py", script_args=rec_args,
                 )
-                print(f"[sweep] Auto-recovered from step {last_ck} -> new job {new_id} ({rec_out})", flush=True)
+                print(f"[sweep] Auto-recovered from step {last_ck + args.ck_offset} -> new job {new_id} ({rec_out})", flush=True)
                 state["prev_train_job_id"] = state["train_job_id"]
                 state["train_job_id"] = new_id
+                state["train_stage"] = "RUNNING"
+                args.base_adapter = new_base
+                args.ck_offset += last_ck
                 args.final_repo = rec_out
                 args.ckpt_repo = f"{rec_out}-ckpt"
                 target_cks = [s for s in (10, 20, 30, 40) if s <= rem_steps]
                 save_state()
+                time.sleep(args.poll_seconds)
+                continue
 
         # 4. Poll and score per-checkpoint eval jobs
         try:
@@ -453,7 +487,7 @@ def main() -> None:
             ev3_files = set()
 
         for ck_label, ck in state["checkpoints"].items():
-            sub = ck["adapter"].rsplit("/", 1)[1]
+            sub = ck["adapter"].split(",")[-1].strip().rsplit("/", 1)[1]
             model_slug = args.model.replace("/", "__")
 
             # Heldout
