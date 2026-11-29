@@ -3,7 +3,8 @@
 This is the general method distilled from `design_edit/` (training Gemma-4-31B to edit UI designs from natural
 requests, after Figma's "Figma-fluent editing model"). It applies to any task of the form
 *(structured document, natural-language request) → edit*: UI designs, CAD models, spreadsheets, configs, slide decks,
-code refactors. The README has the full experiment log; this file is the short version of what to do and why.
+code refactors. [`README.md`](README.md) has the chronological experiment log, and **[`PIPELINE.md`](PIPELINE.md)** has
+the complete from-scratch technical runbook, schemas, commands, and v1–v14 post-mortem for agents.
 
 ## The shape of the pipeline
 

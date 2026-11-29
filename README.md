@@ -1,5 +1,7 @@
 # design_edit: training a small design-editing model
 
+> **Reproducing or extending from scratch?** Read **[`PIPELINE.md`](PIPELINE.md)** (complete end-to-end architecture, CLI runbook, Gemma 4 / Unsloth QLoRA + two-turn review GRPO setup, and post-mortem of what was missed across v1–v14), **[`RECIPE.md`](RECIPE.md)** (short general method), and **[`AGENTS.md`](AGENTS.md)** (guardrails).
+
 A small, open version of the recipe in Figma's
 ["How we're training a Figma-fluent editing model"](https://www.figma.com/blog/training-a-figma-fluent-editing-model/).
 It generates a large set of synthetic (design, request) → edit examples, runs SFT on an open model, then runs RL (GRPO)
