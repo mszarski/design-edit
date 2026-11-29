@@ -517,3 +517,25 @@ def test_grade_eval_v2_split_and_paired_ci(tmp_path, monkeypatch, capsys):
     assert '"n": 1' in captured
     assert "B                        pass: -1.000" in captured
 
+
+def test_eval_sweep_helpers(tmp_path):
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_v14_1_eval_sweep as sweep
+
+    jid = sweep.parse_job_id("✓ Job started\n  id: 6b0bbbbd54072e8b716fc933\n  name: v14-1-grpo-gemma")
+    assert jid == "6b0bbbbd54072e8b716fc933"
+    assert sweep.job_stage({"status": {"stage": "RUNNING"}}) == "RUNNING"
+    metrics = sweep.parse_step_metrics(
+        "noise\n{'loss': '-0.06', 'rewards/checks_reward/mean': '0.639', 'epoch': '0.018'}\n"
+        "{'loss': '-0.06', 'rewards/checks_reward/mean': '0.639', 'epoch': '0.018'}\n"
+    )
+    assert len(metrics) == 1
+    assert metrics[0]["rewards/checks_reward/mean"] == "0.639"
+    rep = tmp_path / "rep.md"
+    sweep.write_report({"train_job_id": jid, "train_stage": "RUNNING", "train_metrics": metrics, "checkpoints": {}}, rep)
+    assert "0.639" in rep.read_text()
+
+

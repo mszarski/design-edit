@@ -38,6 +38,7 @@ from pathlib import Path
 
 # vLLM's flashinfer sampler JIT-compiles with nvcc, which the default Jobs image lacks.
 os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
 def bootstrap(dataset_repo: str) -> None:
