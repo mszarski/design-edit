@@ -212,6 +212,15 @@ hf jobs uv run --flavor h200x2 --timeout 8h --secrets HF_TOKEN scripts/train_grp
 *(Notes: keep GPU 0 in `bf16` when `--vllm-server` is active so NCCL `update_weights` transfers matching `bf16` tensors to the vLLM server; keep `--batch-size` ≤ `4` on 140GB H200 or ≤ `2` on 80GB H100 because Gemma 4's `262,144` vocab makes `[B, L, V]` logits large at `12k` context; `--report-to none` avoids Trackio private-Space sync errors; run `python scripts/materialize_ckpts.py <org>/design-edit-grpo-gemma-v14-1-ckpt` afterwards so `checkpoint-N` subfolders exist.)*
 
 ### Step 6: Gate Checkpoints on `heldout` + `dev`, Then Report Once on `test`
+You can automate the entire checkpoint watch → detached `h200` inference → strict `dev`-only scoring sweep with zero agent/LLM overhead using [`scripts/run_v14_1_eval_sweep.py`](file:///home/antigravity/design-edit/scripts/run_v14_1_eval_sweep.py):
+```bash
+python3 scripts/run_v14_1_eval_sweep.py \
+    --train-job-id <hf_job_id> \
+    --ckpt-repo <org>/design-edit-grpo-gemma-v14-1-ckpt \
+    --final-repo <org>/design-edit-grpo-gemma-v14-1 \
+    --checkpoints 10,20,30,40 --auto-recover
+```
+Or run each step manually:
 1. **Clean baseline + checkpoint comparison on `heldout`** (`k=4` fresh samples at `T=1.0` for **both** base and each `checkpoint-N` — never compare a fresh sample against the `k=8` re-pick rate due to regression-to-the-mean!):
    ```bash
    python scripts/score_heldout.py --dataset <org>/design-edits-v14-rl-gemma \
