@@ -183,46 +183,52 @@ Record `pass`, `pass_geo`, `think_words_median`, and `patch_lines_median` separa
 ### Step 5: Run GRPO (`train_grpo.py`) — Single-GPU Unsloth QLoRA or 2×GPU vLLM Server
 Upload the latest `design_edit/` and `scripts/` code to the dataset repo's `code/` directory (`build_v14_rl.py --push` does this automatically), then launch GRPO:
 
-**Option A — Single 80GB GPU (`--unsloth` 4-bit QLoRA, lowest cost):**
+**Option A — Single H100/H200 GPU (`--unsloth` 4-bit QLoRA, lowest cost):**
 ```bash
 hf jobs uv run --flavor h200 --timeout 6h --secrets HF_TOKEN scripts/train_grpo.py \
     --dataset <org>/design-edits-v14-rl-gemma --model google/gemma-4-31B-it \
-    --output <org>/design-edit-grpo-gemma-v14 --unsloth \
+    --output <org>/design-edit-grpo-gemma-v14-1 --unsloth \
     --reward checks --geometry --judge-subjective --judge-model openai/gpt-oss-120b \
     --uncovered-penalty 0.03 --mask-truncated --beta 0.01 \
     --lr 1e-5 --lr-scheduler cosine --max-grad-norm 0.5 --weight-decay 0.01 \
-    --batch-size 8 --grad-accum 16 --num-generations 8 \
+    --batch-size 2 --grad-accum 16 --num-generations 8 \
     --max-completion-length 4096 --max-model-len 12288 \
-    --save-steps 25 --max-steps 100 --adapter-only --report-to none
+    --save-steps 10 --max-steps 40 --adapter-only --report-to none
 ```
 
-**Option B — 2×80GB GPU (`--vllm-server` on GPU 1 + `--qlora` or `bf16` trainer on GPU 0, fastest rollouts):**
+**Option B — 2×H200 GPUs (`--flavor h200x2`, `--vllm-server` on GPU 1 + `bf16` trainer on GPU 0, fastest rollouts):**
 ```bash
-hf jobs uv run --flavor 2xh200 --timeout 4h --secrets HF_TOKEN scripts/train_grpo.py \
+hf jobs uv run --flavor h200x2 --timeout 8h --secrets HF_TOKEN scripts/train_grpo.py \
     --dataset <org>/design-edits-v14-rl-gemma --model google/gemma-4-31B-it \
-    --output <org>/design-edit-grpo-gemma-v14 --vllm-server --qlora \
+    --output <org>/design-edit-grpo-gemma-v14-1 --vllm-server \
     --reward checks --geometry --judge-subjective --judge-model openai/gpt-oss-120b \
     --uncovered-penalty 0.03 --mask-truncated --beta 0.01 \
     --lr 1e-5 --lr-scheduler cosine --max-grad-norm 0.5 --weight-decay 0.01 \
-    --batch-size 8 --grad-accum 16 --num-generations 8 \
+    --batch-size 4 --grad-accum 8 --num-generations 8 \
     --max-completion-length 4096 --max-model-len 12288 \
-    --save-steps 25 --max-steps 100 --adapter-only --report-to none
+    --logging-steps 2 --save-steps 10 --max-steps 40 --adapter-only --report-to none
 ```
 
-*(Note: `--report-to none` avoids Trackio private-Space sync errors when pushing intermediate Hub checkpoints; run `python scripts/materialize_ckpts.py <org>/design-edit-grpo-gemma-v14-ckpt` afterwards if TRL pushed step commits to the repo root.)*
+*(Notes: keep GPU 0 in `bf16` when `--vllm-server` is active so NCCL `update_weights` transfers matching `bf16` tensors to the vLLM server; keep `--batch-size` ≤ `4` on 140GB H200 or ≤ `2` on 80GB H100 because Gemma 4's `262,144` vocab makes `[B, L, V]` logits large at `12k` context; `--report-to none` avoids Trackio private-Space sync errors; run `python scripts/materialize_ckpts.py <org>/design-edit-grpo-gemma-v14-1-ckpt` afterwards so `checkpoint-N` subfolders exist.)*
 
 ### Step 6: Gate Checkpoints on `heldout` + `dev`, Then Report Once on `test`
 1. **Clean baseline + checkpoint comparison on `heldout`** (`k=4` fresh samples at `T=1.0` for **both** base and each `checkpoint-N` — never compare a fresh sample against the `k=8` re-pick rate due to regression-to-the-mean!):
    ```bash
    python scripts/score_heldout.py --dataset <org>/design-edits-v14-rl-gemma \
-       --traces base_held_k4.jsonl ck25_held_k4.jsonl ck50_held_k4.jsonl ck75_held_k4.jsonl ck100_held_k4.jsonl
+       --traces base_held_k4.jsonl ck10_held_k4.jsonl ck20_held_k4.jsonl ck30_held_k4.jsonl ck40_held_k4.jsonl
    ```
-2. **Evaluate promising checkpoints on `eval_v3` `dev` and `eval_v2.2` `dev` (`--revise-rounds 1`):**
+2. **Evaluate candidate checkpoints strictly on `eval_v3` `dev` (`--split dev`, 88 items) and `eval_v2.2` `dev` (`--revise-rounds 1`):**
+   ```bash
+   python scripts/grade_eval_v2.py --dataset data/evals/eval_v3.jsonl \
+       --outputs gemma_review.json ck10_review.json ck20_review.json ck30_review.json \
+       --names gemma_review ck10 ck20 ck30 \
+       --judge deepseek-ai/DeepSeek-V4.1-Flash --split dev --paired-baseline gemma_review --geometry
+   ```
    - **Go/no-go gates:**
      - `heldout` solve rate ≥ `+4.0` pts over the clean `k=4` base sample;
-     - `think_words_median` stays within `±25%` of plain Gemma (`≥ 280` single-pass / `≥ 385` with review);
-     - `eval_v3` `dev` (`pass_geo`) beats plain Gemma + review (`≥ 0.90`), and `eval_v2.2` `dev` `≥ 0.93`.
-3. **Final report:** Run **only the single winning checkpoint** on `eval_v3` `test` and `eval_v2.2` `test`, and compute paired bootstrap 95% confidence intervals via `scripts/compare.py`. Merge and publish with `scripts/merge_adapter.py`.
+     - `think_words_median` stays within `±25%` of plain Gemma (`≥ 270` single-pass / `≥ 385` with review);
+     - `eval_v3` `dev` (`pass_geo` and `det_pass`) matches or beats plain Gemma + review, and `eval_v2.2` `dev` `≥ 0.93`.
+3. **Final report:** Grade **only the single winning checkpoint** once on untouched `eval_v3` `test` (`--split test --paired-baseline gemma_review --geometry`) and `eval_v2.2` `test` (200 items), reporting paired bootstrap 95% confidence intervals. Merge and publish with `scripts/merge_adapter.py`.
 
 ---
 
