@@ -149,7 +149,7 @@ def launch_checkpoint_evals(ck_label: str, adapter_spec: str, rl_dataset: str, t
         script_args=[
             "--dataset", ev3_repo,
             "--model", model, "--adapter", adapter_spec,
-            "--vllm", "--batch", "64", "--max-new-tokens", "4096", "--max-model-len", "16384",
+            "--vllm", "--batch", "64", "--max-new-tokens", "8192", "--max-model-len", "20480",
             "--revise-rounds", "1",
             "--results-repo", ev3_repo, "--tag", f"ev3_v14_1_{ck_label}_review",
         ],
@@ -162,7 +162,7 @@ def launch_checkpoint_evals(ck_label: str, adapter_spec: str, rl_dataset: str, t
         script_args=[
             "--dataset", ev2_repo,
             "--model", model, "--adapter", adapter_spec,
-            "--vllm", "--batch", "64", "--max-new-tokens", "4096", "--max-model-len", "16384",
+            "--vllm", "--batch", "64", "--max-new-tokens", "8192", "--max-model-len", "20480",
             "--revise-rounds", "1",
             "--results-repo", ev3_repo, "--tag", f"ev22_v14_1_{ck_label}_review",
         ],
