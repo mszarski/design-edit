@@ -92,11 +92,25 @@ def parse_step_metrics(log_text: str) -> list[dict]:
 
 
 def fetch_train_metrics(job_id: str) -> list[dict]:
-    p = subprocess.run(
-        ["hf", "jobs", "logs", job_id],
-        capture_output=True, text=True, env=env_with_token(), timeout=120,
-    )
-    return parse_step_metrics(p.stdout) if p.returncode == 0 else []
+    try:
+        p = subprocess.run(
+            ["hf", "jobs", "logs", job_id],
+            capture_output=True, text=True, env=env_with_token(), timeout=120,
+        )
+        return parse_step_metrics(p.stdout) if p.returncode == 0 else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def merge_metrics(existing: list[dict], incoming: list[dict]) -> list[dict]:
+    by_ep: dict[float, dict] = {}
+    for m in (existing or []) + (incoming or []):
+        try:
+            key = round(float(m.get("epoch", 0.0)), 4)
+        except Exception:  # noqa: BLE001
+            continue
+        by_ep[key] = m
+    return [by_ep[k] for k in sorted(by_ep)]
 
 
 def launch_detached_uv_job(name: str, flavor: str, timeout: str, script: str, script_args: list[str]) -> str:
@@ -328,14 +342,26 @@ def main() -> None:
         t_stage = job_stage(t_info)
         state["train_stage"] = t_stage
         metrics = fetch_train_metrics(state["train_job_id"])
-        if metrics:
-            state["train_metrics"] = metrics
+        state["train_metrics"] = merge_metrics(state.get("train_metrics", []), metrics)
 
         # 2. Check checkpoint repo (read-only while training is running)
         try:
             ckpt_files = set(api.list_repo_files(args.ckpt_repo))
         except Exception:  # noqa: BLE001
             ckpt_files = set()
+
+        ts_cks = sorted(int(m.group(1)) for f in ckpt_files if (m := re.match(r"checkpoint-(\d+)/trainer_state\.json$", f)))
+        if ts_cks and state.get("last_ts_ck") != ts_cks[-1]:
+            try:
+                from huggingface_hub import hf_hub_download
+
+                ts_p = hf_hub_download(args.ckpt_repo, f"checkpoint-{ts_cks[-1]}/trainer_state.json", token=load_hf_token())
+                hist = [{k: round(v, 5) if isinstance(v, float) else v for k, v in h.items()}
+                        for h in json.load(open(ts_p)).get("log_history", []) if "loss" in h]
+                state["train_metrics"] = merge_metrics(hist, state.get("train_metrics", []))
+                state["last_ts_ck"] = ts_cks[-1]
+            except Exception:  # noqa: BLE001
+                pass
 
         if t_stage == "COMPLETED" and any(f"checkpoint-{ck}/adapter_model.safetensors" not in ckpt_files for ck in target_cks):
             subprocess.run([sys.executable, "scripts/materialize_ckpts.py", args.ckpt_repo],
