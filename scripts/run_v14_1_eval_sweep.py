@@ -293,6 +293,8 @@ def main() -> None:
     ap.add_argument("--state-file", default="data/evals/v14_1_sweep_state.json")
     ap.add_argument("--report-file", default="data/evals/v14_1_sweep_report.md")
     ap.add_argument("--mirror-report", default=None)
+    ap.add_argument("--hf-log-repo", default="mszarski/design-edit-repo",
+                    help="private HF dataset repo where live_experiment_log.md is synced on milestone changes")
     ap.add_argument("--auto-recover", action="store_true",
                     help="if training job errors (e.g. OOM), relaunch remaining steps at batch-size=2 grad-accum=16")
     args = ap.parse_args()
@@ -309,11 +311,30 @@ def main() -> None:
         state = json.loads(state_path.read_text())
     else:
         state = {"train_job_id": args.train_job_id, "checkpoints": {}, "recoveries": 0}
+    last_hf_sig = ""
 
     def save_state() -> None:
+        nonlocal last_hf_sig
         state_path.parent.mkdir(parents=True, exist_ok=True)
         state_path.write_text(json.dumps(state, indent=2))
         write_report(state, report_path, mirror_path)
+        sig = json.dumps({
+            "stage": state.get("train_stage"),
+            "cks": {k: [bool(v.get("heldout_score")), bool(v.get("ev3_dev_grade")), bool(v.get("ev22_dev_grade"))]
+                    for k, v in sorted(state.get("checkpoints", {}).items())},
+        })
+        if args.hf_log_repo and sig != last_hf_sig:
+            try:
+                api.upload_file(
+                    path_or_fileobj=str(report_path),
+                    path_in_repo="live_experiment_log.md",
+                    repo_id=args.hf_log_repo,
+                    repo_type="dataset",
+                    commit_message=f"Update live_experiment_log.md ({state.get('train_stage')})",
+                )
+                last_hf_sig = sig
+            except Exception:  # noqa: BLE001
+                pass
 
     ev22_base_json = ROOT / "data" / "evals" / "ev22_gemma_review.json"
     if not ev22_base_json.exists():
