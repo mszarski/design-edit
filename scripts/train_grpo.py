@@ -2,12 +2,13 @@
 # requires-python = ">=3.10"
 # dependencies = [
 #     "trl[vllm]==1.17.1",
+#     "torchvision",
 #     "playwright",
 #     "kernels",
 #     "flash-linear-attention",
 #     "peft>=0.17",
 #     "accelerate>=1.0",
-#     "bitsandbytes>=0.45",
+#     "bitsandbytes>=0.45.5",
 #     "datasets>=3.0",
 #     "huggingface_hub>=0.34",
 #     "trackio",
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import inspect
 import json
 import os
 import subprocess
@@ -39,27 +41,35 @@ os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
 
 
 def bootstrap(dataset_repo: str) -> None:
-    """Make ``design_edit`` importable: use the local checkout, or fetch it from the dataset repo's code/ dir."""
+    """Make ``design_edit`` and sibling ``scripts`` importable locally or from the dataset repo's ``code/`` dir."""
+    local = Path(__file__).resolve().parents[1]
+    if (local / "design_edit").is_dir():
+        for p in (local, local / "scripts"):
+            if str(p) not in sys.path:
+                sys.path.insert(0, str(p))
+        return
     try:
-        import design_edit  # noqa: F401
+        import design_edit as _de  # noqa: F401
+        root = Path(_de.__file__).resolve().parents[1]
+        if str(root / "scripts") not in sys.path and (root / "scripts").is_dir():
+            sys.path.insert(0, str(root / "scripts"))
         return
     except ImportError:
         pass
-    local = Path(__file__).resolve().parents[1]
-    if (local / "design_edit").is_dir():
-        sys.path.insert(0, str(local))
-        return
     from huggingface_hub import snapshot_download
 
-    path = snapshot_download(dataset_repo, repo_type="dataset", allow_patterns=["code/**"])
-    sys.path.insert(0, str(Path(path) / "code"))
+    path = Path(snapshot_download(dataset_repo, repo_type="dataset", allow_patterns=["code/**"])) / "code"
+    for p in (path, path / "scripts"):
+        if str(p) not in sys.path:
+            sys.path.insert(0, str(p))
 
 
 def ensure_unsloth() -> None:
-    """Import ``unsloth`` before ``trl``/``transformers``/``peft`` (installing via uv/pip if needed on Jobs)."""
+    """Import ``unsloth`` before ``trl``/``transformers``/``peft`` into the active ``uv``/venv interpreter."""
     if importlib.util.find_spec("unsloth") is None:
         uv = os.popen("command -v uv").read().strip()
-        cmd = [uv, "pip", "install", "--system", "unsloth"] if uv else [sys.executable, "-m", "pip", "install", "unsloth"]
+        cmd = ([uv, "pip", "install", "--python", sys.executable, "unsloth"]
+               if uv else [sys.executable, "-m", "pip", "install", "unsloth"])
         subprocess.run(cmd, check=True)
     import unsloth  # noqa: F401
 
@@ -412,7 +422,7 @@ def main() -> None:
     if args.template_kwargs:
         tkw.update(json.loads(args.template_kwargs))
 
-    config = GRPOConfig(
+    grpo_kwargs = dict(
         output_dir="grpo-out",
         learning_rate=args.lr,
         lr_scheduler_type=args.lr_scheduler,
@@ -445,13 +455,18 @@ def main() -> None:
         use_vllm=args.vllm_server or (args.vllm and not args.unsloth),
         vllm_mode="server" if args.vllm_server else "colocate",
         chat_template_kwargs=tkw,
-        **({"model_init_kwargs": model_init_kwargs} if model_init_kwargs is not None else {}),
         vllm_gpu_memory_utilization=args.vllm_mem,
         vllm_max_model_length=args.max_model_len,
         report_to=args.report_to,
         project="design-edit",
         run_name=f"grpo-{args.output.split('/')[-1]}",
     )
+    if model_init_kwargs is not None:
+        grpo_kwargs["model_init_kwargs"] = model_init_kwargs
+    valid_params = set(inspect.signature(GRPOConfig.__init__).parameters)
+    if "VAR_KEYWORD" not in {p.kind.name for p in inspect.signature(GRPOConfig.__init__).parameters.values()}:
+        grpo_kwargs = {k: v for k, v in grpo_kwargs.items() if k in valid_params}
+    config = GRPOConfig(**grpo_kwargs)
     trainer = GRPOTrainer(
         model=model_obj,
         processing_class=tok,

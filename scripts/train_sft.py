@@ -3,9 +3,10 @@
 # dependencies = [
 #     "trl>=1.0",
 #     "transformers>=5.0",
+#     "torchvision",
 #     "peft>=0.17",
 #     "accelerate>=1.0",
-#     "bitsandbytes>=0.45",
+#     "bitsandbytes>=0.45.5",
 #     "datasets>=3.0",
 #     "huggingface_hub>=0.34",
 #     "trackio",
@@ -55,10 +56,11 @@ def bootstrap(dataset_repo: str) -> None:
 
 
 def ensure_unsloth() -> None:
-    """Import ``unsloth`` before ``trl``/``transformers``/``peft`` (installing via uv/pip if needed on Jobs)."""
+    """Import ``unsloth`` before ``trl``/``transformers``/``peft`` into the active ``uv``/venv interpreter."""
     if importlib.util.find_spec("unsloth") is None:
         uv = os.popen("command -v uv").read().strip()
-        cmd = [uv, "pip", "install", "--system", "unsloth"] if uv else [sys.executable, "-m", "pip", "install", "unsloth"]
+        cmd = ([uv, "pip", "install", "--python", sys.executable, "unsloth"]
+               if uv else [sys.executable, "-m", "pip", "install", "unsloth"])
         subprocess.run(cmd, check=True)
     import unsloth  # noqa: F401
 
