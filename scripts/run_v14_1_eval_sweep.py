@@ -415,11 +415,45 @@ def main() -> None:
             except Exception:  # noqa: BLE001
                 pass
 
+        step_commits: dict[int, str] = {}
+        try:
+            for c in api.list_repo_commits(args.ckpt_repo):
+                m = re.match(r"Training in progress, step (\d+)\b", c.title or "")
+                if m:
+                    step_num = int(m.group(1))
+                    step_commits.setdefault(step_num, c.commit_id)
+        except Exception:  # noqa: BLE001
+            pass
+
         for ck in target_cks:
             ck_label = f"ck{ck + args.ck_offset}"
+            if ck_label in state["checkpoints"]:
+                continue
             sub = f"checkpoint-{ck}"
             ready_in_ckpt = (f"{sub}/adapter_model.safetensors" in ckpt_files and f"{sub}/adapter_config.json" in ckpt_files)
             raw_spec = f"{args.ckpt_repo}/{sub}"
+            if not ready_in_ckpt and ck in step_commits:
+                try:
+                    import tempfile
+                    from huggingface_hub import hf_hub_download
+
+                    mirror_repo = f"{args.final_repo}-mirror"
+                    mirror_sub = f"checkpoint-{ck + args.ck_offset}"
+                    api.create_repo(mirror_repo, private=True, exist_ok=True)
+                    with tempfile.TemporaryDirectory() as d:
+                        for fn in ("adapter_config.json", "adapter_model.safetensors"):
+                            hf_hub_download(args.ckpt_repo, fn, revision=step_commits[ck], local_dir=d, token=load_hf_token())
+                        api.upload_folder(
+                            repo_id=mirror_repo,
+                            folder_path=d,
+                            path_in_repo=mirror_sub,
+                            allow_patterns=["adapter_*"],
+                            commit_message=f"Mirror {ck_label} from {args.ckpt_repo}@{step_commits[ck][:10]}",
+                        )
+                    ready_in_ckpt = True
+                    raw_spec = f"{mirror_repo}/{mirror_sub}"
+                except Exception as e:  # noqa: BLE001
+                    print(f"[sweep] Mirror pending for {ck_label}: {e}", flush=True)
             if not ready_in_ckpt and ck == max(target_cks) and t_stage == "COMPLETED":
                 try:
                     final_files = set(api.list_repo_files(args.final_repo))
