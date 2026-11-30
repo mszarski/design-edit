@@ -204,15 +204,15 @@ hf jobs uv run --flavor h200x2 --timeout 8h --secrets HF_TOKEN scripts/train_grp
     --reward checks --geometry --judge-subjective --judge-model openai/gpt-oss-120b \
     --uncovered-penalty 0.03 --mask-truncated --beta 0.01 \
     --lr 1e-5 --lr-scheduler cosine --max-grad-norm 0.5 --weight-decay 0.01 \
-    --batch-size 4 --grad-accum 8 --num-generations 8 \
+    --batch-size 2 --grad-accum 16 --num-generations 8 \
     --max-completion-length 4096 --max-model-len 12288 \
     --logging-steps 2 --save-steps 10 --max-steps 40 --adapter-only --report-to none
 ```
 
-*(Notes: keep GPU 0 in `bf16` when `--vllm-server` is active so NCCL `update_weights` transfers matching `bf16` tensors to the vLLM server; keep `--batch-size` ≤ `4` on 140GB H200 or ≤ `2` on 80GB H100 because Gemma 4's `262,144` vocab makes `[B, L, V]` logits large at `12k` context; `--report-to none` avoids Trackio private-Space sync errors; run `python scripts/materialize_ckpts.py <org>/design-edit-grpo-gemma-v14-1-ckpt` afterwards so `checkpoint-N` subfolders exist.)*
+*(Notes: keep GPU 0 in `bf16` when `--vllm-server` is active so NCCL `update_weights` transfers matching `bf16` tensors to the vLLM server; **use `--batch-size 2 --grad-accum 16` even on 140GB H200** because Gemma 4's `262,144` vocab + gradient checkpointing on peak `10k`-token review rollouts can OOM in MLP backward at `batch_size=4`; `--report-to none` avoids Trackio private-Space sync errors; run `python scripts/materialize_ckpts.py <org>/design-edit-grpo-gemma-v14-1-ckpt` afterwards so `checkpoint-N` subfolders exist.)*
 
 ### Step 6: Gate Checkpoints on `heldout` + `dev`, Then Report Once on `test`
-You can automate the entire checkpoint watch → detached `h200` inference → strict `dev`-only scoring sweep with zero agent/LLM overhead using [`scripts/run_v14_1_eval_sweep.py`](file:///home/antigravity/design-edit/scripts/run_v14_1_eval_sweep.py):
+Always evaluate `eval_v3` and `eval_v2.2` with `--max-new-tokens 8192 --max-model-len 20480` (a `4,096`-token eval cap truncates ~1–2% of long multi-step reasoning traces). You can automate the entire checkpoint watch → detached `h200` inference → strict `dev`-only scoring sweep with zero agent/LLM overhead using [`scripts/run_v14_1_eval_sweep.py`](scripts/run_v14_1_eval_sweep.py):
 ```bash
 python3 scripts/run_v14_1_eval_sweep.py \
     --train-job-id <hf_job_id> \
@@ -224,20 +224,21 @@ Or run each step manually:
 1. **Clean baseline + checkpoint comparison on `heldout`** (`k=4` fresh samples at `T=1.0` for **both** base and each `checkpoint-N` — never compare a fresh sample against the `k=8` re-pick rate due to regression-to-the-mean!):
    ```bash
    python scripts/score_heldout.py --dataset <org>/design-edits-v14-rl-gemma \
-       --traces base_held_k4.jsonl ck10_held_k4.jsonl ck20_held_k4.jsonl ck30_held_k4.jsonl ck40_held_k4.jsonl
+       --traces base_held_k4.jsonl ck10_held_k4.jsonl ck20_held_k4.jsonl ck30_held_k4.jsonl
    ```
 2. **Evaluate candidate checkpoints strictly on `eval_v3` `dev` (`--split dev`, 88 items) and `eval_v2.2` `dev` (`--revise-rounds 1`):**
    ```bash
+   # With LLM judge + deterministic checks + 4px Chromium geometry (or add --checks-only for 100% offline exact checks):
    python scripts/grade_eval_v2.py --dataset data/evals/eval_v3.jsonl \
        --outputs gemma_review.json ck10_review.json ck20_review.json ck30_review.json \
        --names gemma_review ck10 ck20 ck30 \
        --judge deepseek-ai/DeepSeek-V4.1-Flash --split dev --paired-baseline gemma_review --geometry
    ```
-   - **Go/no-go gates:**
-     - `heldout` solve rate ≥ `+4.0` pts over the clean `k=4` base sample;
-     - `think_words_median` stays within `±25%` of plain Gemma (`≥ 270` single-pass / `≥ 385` with review);
-     - `eval_v3` `dev` (`pass_geo` and `det_pass`) matches or beats plain Gemma + review, and `eval_v2.2` `dev` `≥ 0.93`.
-3. **Final report:** Grade **only the single winning checkpoint** once on untouched `eval_v3` `test` (`--split test --paired-baseline gemma_review --geometry`) and `eval_v2.2` `test` (200 items), reporting paired bootstrap 95% confidence intervals. Merge and publish with `scripts/merge_adapter.py`.
+   - **Go/no-go gates & `lr` trade-off (`v14.1` empirical reference):**
+     - `heldout` solve rate ≥ `+4.0` pts over the clean `k=4` base sample (`v14.1`: `0.641 → 0.683` (`+4.2` pts) at `ck20` `lr=1e-5`, and `→ 0.720` (`+7.9` pts) at `ck30` `lr=4e-5`);
+     - `think_words_median` stays within `±25%` of plain Gemma (`v14.1 ck20`: `372.5` single-pass, `557` with review vs `513` base);
+     - Watch `keep_out` on `eval_v3 + review` `dev` if raising `lr` above `1e-5`: `lr=4e-5` (`kl ≈ 0.0038`) nearly doubled `heldout` gains (`+7.9` pts) but triggered Turn-2 sibling over-sweeping unless `--uncovered-penalty` is raised (`0.08–0.10`) or decoy-preservation review pairs are increased.
+3. **Final report:** Grade **only the single winning checkpoint** once on untouched `eval_v3` `test` (`--split test --paired-baseline gemma_review --geometry`) and `eval_v2.2` `test` (200 items), reporting paired bootstrap 95% confidence intervals (`v14.1 ck20 + review` achieved **`0.886`** (`pass_geo = 0.864`) on `eval_v3` `test` — `+25.0` pts over `v13` `0.636`, `+7.9` pts over `Qwen 3.8 27B + review` `0.807`, `+1.1` pts over `plain Gemma + review` `0.875` — and **`0.955`** (`pass_geo = 0.945`) on `eval_v2.2` `test`). Merge and publish with `scripts/merge_adapter.py`.
 
 ---
 

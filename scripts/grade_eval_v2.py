@@ -29,13 +29,31 @@ from design_edit.leak import dsl_violations  # noqa: E402
 from design_edit.schema import PatchError, apply_patch, parse, serialize, strip_fences  # noqa: E402
 
 
-def grade_row(row: dict, output: str, cache: dict, judge: str, show_checks: bool = False) -> dict:
+def grade_row(row: dict, output: str, cache: dict, judge: str, show_checks: bool = False,
+              checks_only: bool = False) -> dict:
     d = None
     if row.get("checks"):  # deterministic keep-in/keep-out grade (design_edit.checks), where the item has one
         from design_edit.checks import grade_checks
 
         d = grade_checks(row["before"], strip_fences(output).strip(), row["checks"], row["allowed"],
                          row.get("design_system"))
+    if checks_only:
+        if not d:
+            return {"pass": None, "frac": None, "why": "no deterministic checks"}
+        before = parse(row["before"])
+        patch = strip_fences(output).strip()
+        if not patch or not d["valid"]:
+            return {"pass": False, "frac": 0.0, "det_pass": False, "det_score": 0.0, "why": d.get("why", "invalid")}
+        try:
+            after = apply_patch(before, patch)
+        except (PatchError, ValueError, KeyError, IndexError) as e:
+            return {"pass": False, "frac": 0.0, "det_pass": False, "det_score": 0.0, "why": f"invalid: {str(e)[:80]}"}
+        if dsl_violations(before, after):
+            return {"pass": False, "frac": 0.0, "det_pass": False, "det_score": 0.0, "why": "not in the design language"}
+        if serialize(after) == serialize(before):
+            return {"pass": False, "frac": 0.0, "det_pass": False, "det_score": 0.0, "why": "no change"}
+        return {"pass": bool(d["pass"]), "frac": float(d["score"]), "det_pass": bool(d["pass"]),
+                "det_score": float(d["score"]), "why": d.get("why", "")}
     note = ""
     if show_checks and d and d["valid"]:
         note = ("Automatic structural checks (exact, but they encode one reading of the request and can be stricter "
@@ -61,15 +79,16 @@ def _grade_row(row: dict, output: str, cache: dict, judge: str, note: str = "") 
         return {"pass": False, "frac": 0.0, "why": "no change"}
     salt = row["criteria"] + note if (row.get("repair") or note) else ""  # eval v2.1: criteria are part of the key
     key = hashlib.sha1((row["instruction"] + row["before"] + serialize(after) + salt).encode()).hexdigest()
-    if key not in cache:
+    if not cache.get(key):
         crit = json.loads(row["criteria"])
         v = None
         for _ in range(2):  # the judge occasionally returns unparseable output
             v = grade(row["design_system"], before, row["instruction"], crit, after, model=judge, note=note)
             if v:
                 break
-        cache[key] = v
-    v = cache[key]
+        if v:
+            cache[key] = v
+    v = cache.get(key)
     if not v:
         return {"pass": None, "frac": None, "why": "judge unavailable"}
     return {"pass": all(v), "frac": sum(v) / len(v), "why": "" if all(v) else
@@ -98,6 +117,8 @@ def main() -> None:
     ap.add_argument("--paired-baseline", default=None,
                     help="compute paired differences + 95%% bootstrap CIs against this named output")
     ap.add_argument("--show-checks", action="store_true", help="tell the judge the deterministic check result")
+    ap.add_argument("--checks-only", action="store_true",
+                    help="grade deterministically via design_edit.checks + dsl_violations (no LLM judge API calls)")
     ap.add_argument("--geometry", action="store_true",
                     help="render before/after (Chromium) and report answers that introduce clipping, overlap, text "
                          "overflow or off-page content; 'pass_geo' = pass and no new layout issue")
@@ -122,10 +143,13 @@ def main() -> None:
         outs = [r["output"] for r in json.load(open(path))["rows"]]
         assert len(outs) == len(rows), f"{path}: {len(outs)} outputs for {len(rows)} items"
         with ThreadPoolExecutor(16) as pool:
-            grades = list(pool.map(lambda i: grade_row(rows[i], outs[i], cache, args.judge, args.show_checks)
-                                   if _active(rows[i]) else {"pass": None, "frac": None, "why": "skipped"},
-                                   range(len(rows))))
-        Path(args.cache).write_text(json.dumps(cache))
+            grades = list(pool.map(
+                lambda i: grade_row(rows[i], outs[i], cache, args.judge, args.show_checks, args.checks_only)
+                if _active(rows[i]) else {"pass": None, "frac": None, "why": "skipped"},
+                range(len(rows)),
+            ))
+        if not args.checks_only:
+            Path(args.cache).write_text(json.dumps(cache))
         by = defaultdict(list)
         for r, g in zip(rows, grades):
             if g["pass"] is not None:

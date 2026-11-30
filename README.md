@@ -1418,15 +1418,12 @@ compared against plain Qwen *with* reasoning. `design-edit-sft27b` (trained no-t
   exactly as at inference (`--match-inference-prompt`).
 
 ### Where it stands
-**Update (eval v3):** on harder items on larger screens, the trained model (0.644) is significantly *below* plain
-Gemma with thinking (0.747) and plain Qwen (0.767). Training compressed the reasoning and the edits (see "Eval v3").
-On the v2-style distribution below it is the best model; it does not generalize to harder edits.
-
-On eval v2.2 (398 items, blind-repaired), our RL models score 0.955–0.960. That is significantly above plain
-Qwen 3.8 27B with reasoning (0.924; +3 ± 2.8 points paired) and far above plain Gemma (0.708, or 0.861 with
-thinking). The best checkpoints are statistically tied; v13 and RL v12b checkpoint-150 are equally good choices. The
-eval is nearly saturated (2 items fail for every model), so the next step needs a harder eval as much as a
-better model.
+**Update (`v14.1`, Gemma 4 31B + two-turn review GRPO + Unsloth QLoRA — see [`PLAN_v14.md`](PLAN_v14.md) and [`PIPELINE.md`](PIPELINE.md)):**
+Fixing the silent reward/data bugs from `v12–v14` (preserving `"design_system"` through `train_grpo.py`'s `select_columns`, splitting reasoning on `<channel|>` token IDs instead of stripping special tokens, `gemma-trainer` decoder-only LoRA scoping, and training Turn-1 + Turn-2 self-review jointly on `mszarski/design-edits-v14-rl-gemma`) cured every regression:
+- **Screen-disjoint RL `heldout` (`101` prompts, `k=4`):** rose from **`0.641`** (clean base) → **`0.683`** (`+4.2` pts at `ck20`, `lr=1e-5`) → **`0.720`** (`+7.9` pts, `95%` CI `[+0.020, +0.141]` at `ck30`, `lr=4e-5`), with zero reasoning compression (`360.5 → 372.5` single-pass / `513 → 557` review words).
+- **Untouched `eval_v3` `test` (`88` items, checks + `4px` Chromium geometry):** **`v14.1 ck20 + 1 review`** (`mszarski/design-edit-grpo-gemma-v14-1/adapter`, chosen strictly on `dev`) reaches **`0.886` (`pass_geo = 0.864`, `0` empty, `new_lint` cut `2.8×` from `0.0966 → 0.0341`)** — **`+25.0` points above `v13` (`0.636`)**, **`+12.5` points above single-pass plain Gemma (`0.761`)**, **`+7.9` points above `Qwen 3.8 27B + review` (`0.807`)**, and **`+1.1` points (`[−0.034, +0.057]`) above `plain Gemma + review` (`0.875`)**.
+- **Untouched `eval_v2.2` `test` (`200` items):** **`v14.1 ck20 + 1 review`** scores **`0.955` (`pass_geo = 0.945`, `structure = 1.000`, `consistency = 1.000`, `direct = 0.980`)**, matching `v13`'s `0.955` ceiling without losing large-screen reasoning.
+- **Single-GPU Unsloth 4-bit QLoRA (`--unsloth`):** verified end-to-end on `google/gemma-4-31B-it` (`0.78%` trainable decoder params on `1× H200`).
 
 ### What we learned
 1. **Data drives most of the gains.** The large jumps came from realistic design-system examples, broader edit types

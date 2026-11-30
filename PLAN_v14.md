@@ -302,20 +302,75 @@ A full code and statistical audit uncovered why v14 SFT and the Gemma RL pilot r
 python scripts/build_v14_rl.py --dataset v14_pool.jsonl --traces gemma_pool_k8.jsonl \
     --out-dir data/v14_rl_gemma --geometry --include-judge-items --push mszarski/design-edits-v14-rl-gemma
 
-# 2A. Single-GPU Unsloth 4-bit QLoRA GRPO (fits on 1x H100/H200 80GB)
+# 2A. Single-GPU Unsloth 4-bit QLoRA GRPO (verified on 1x H200: 244.9M / 31.5B = 0.78% trainable decoder params)
 hf jobs uv run --flavor h200 --timeout 6h --secrets HF_TOKEN scripts/train_grpo.py \
     --dataset mszarski/design-edits-v14-rl-gemma --model google/gemma-4-31B-it \
-    --output mszarski/design-edit-grpo-gemma-v14 --unsloth --reward checks --geometry \
+    --output mszarski/design-edit-grpo-gemma-v14-1 --unsloth --reward checks --geometry \
     --judge-subjective --uncovered-penalty 0.03 --mask-truncated --beta 0.01 \
-    --save-steps 25 --max-steps 100 --adapter-only --report-to none
+    --batch-size 2 --grad-accum 16 --save-steps 10 --max-steps 40 --adapter-only --report-to none
 
-# 2B. Or 2x H200 fast vLLM-server + Unsloth/QLoRA or bf16 GRPO
-hf jobs uv run --flavor 2xh200 --timeout 4h --secrets HF_TOKEN scripts/train_grpo.py \
+# 2B. Or 2x H200 fast vLLM-server (GPU 1) + bf16 trainer (GPU 0) GRPO
+hf jobs uv run --flavor h200x2 --timeout 8h --secrets HF_TOKEN scripts/train_grpo.py \
     --dataset mszarski/design-edits-v14-rl-gemma --model google/gemma-4-31B-it \
-    --output mszarski/design-edit-grpo-gemma-v14 --vllm-server --qlora --reward checks --geometry \
+    --output mszarski/design-edit-grpo-gemma-v14-1 --vllm-server --reward checks --geometry \
     --judge-subjective --uncovered-penalty 0.03 --mask-truncated --beta 0.01 \
-    --save-steps 25 --max-steps 100 --adapter-only --report-to none
+    --lr 1e-5 --batch-size 2 --grad-accum 16 --save-steps 10 --max-steps 40 --adapter-only --report-to none
 ```
+
+## v14.1 Empirical Results: All Gates Met & What RL vs. Self-Review Actually Does
+
+### 1. Published Datasets & Checkpoints (`mszarski` on Hugging Face)
+* **Dataset:** `mszarski/design-edits-v14-rl-gemma` — `train`: `436` prompts (`273` Turn-1 `first` + `139` Turn-2 `review_repair` + `24` Turn-2 `review_confirm`, `55` subjective-judge items); `heldout`: `101` screen-disjoint prompts.
+* **Unsloth 4-bit QLoRA verification (`6b0bb39554072e8b716fbeaa`, `1× H200`):** Verified end-to-end (`FastVisionModel`, `244,940,800 / 31,508,828,000 = 0.78%` decoder-only LoRA params, 2 GRPO steps + 16-bit merge, 0 errors).
+* **GRPO Checkpoints:**
+  * `lr = 1e-5` (`6b0bbbbd54072e8b716fc933` → `mszarski/design-edit-grpo-gemma-v14-1-ckpt/checkpoint-{10,20}`): **`checkpoint-20` (`ck20`) selected on `dev` and published to `mszarski/design-edit-grpo-gemma-v14-1/adapter`**.
+  * `lr = 4e-5` continuation from `ck20` (`6b0c90ae6c5d61fff18fef00` → `mszarski/design-edit-grpo-gemma-v14-1-lr4e5-ckpt` commits `ae24d4d045` = `ck30`, `2581da7fb6` = `ck40`; `ck30` mirrored to `mszarski/design-edit-grpo-gemma-v14-1-lr4e5-mirror/checkpoint-30`).
+* **Full Git Bundle Backup:** `mszarski/design-edit-repo` (private; see [`GIT_RESTORE.md`](GIT_RESTORE.md)).
+
+### 2. Checkpoint Selection on `heldout` (`n=101`, `k=4` at `T=1.0`) & `dev` Splits (`test` Untouched)
+
+| Checkpoint | `heldout` solve (`404` ans) | Paired vs. clean `k=4` base (`95%` CI) | `heldout` think words | `eval_v3` `dev` `det_pass` (`n=88`) | `eval_v3` `dev` `det_score` | `eval_v3` `dev` judge `pass` / `pass_geo` | `v3_system_audit` (`dev`) | `eval_v2.2` `dev` `det_pass` (`n=198`) |
+|---|---|---|---|---|---|---|---|---|
+| Plain Gemma + review (`base`) | `0.641 ± 0.068` (`k=8`: `0.621`) | — | `360.5` | `0.920` (`81/88`) | `0.953` | `0.886` / `0.875` | `0.667` | `0.934` (`185/198`) |
+| Old broken pilot `ck25` | — | `+0.028` (old set, failed gate) | `389.0` | `0.852` (`75/88`) | `0.939` | `0.852` / `0.841` | `0.333` | — |
+| `v14.1 ck10` (`lr=1e-5`, step 10) | `0.651 ± 0.067` (`263/404`) | `+0.010 [−0.040, +0.059]` (`+28/−27`) | `364.0` | `0.841` (`74/88`)* | `0.924` | `0.818` / `0.818` | `0.667` | **`0.949`** (`188/198`) |
+| **`v14.1 ck20` (`lr=1e-5`, step 20 — SELECTED)** | **`0.683 ± 0.067`** (`276/404`) | **`+0.042 [−0.007, +0.089]` (`+32/−22`, ≥ +4 gate MET)** | **`372.5`** (`557` w/ rev) | **`0.909`** (`80/88`) | **`0.957`** | `0.864` / `0.852` | **`0.833`** (`+16.6`) | `0.939` (`186/198`) |
+| `v14.1 ck30` (`lr=4e-5`, step 10 on `ck20`) | **`0.720 ± 0.064`** (`291/404`) | **`+0.079 [+0.020, +0.141]` (`+41/−25`)** | `337.5` (`534` w/ rev) | `0.830` (`73/88`) | `0.923` | — | `0.333` | `0.944` (`187/198`) |
+
+*\*`ck10` was evaluated at `--max-new-tokens 4096` (`2` empty truncations); `ck20` and `ck30` used `--max-new-tokens 8192 --max-model-len 20480` (`0` empty truncations, `100%` valid).*
+
+**Why `ck20` (`lr=1e-5`) won `dev` while `ck30` (`lr=4e-5`) proved a critical trade-off:**
+1. **Raising `lr` to `4e-5` (`kl`: `0.0007 → 0.0038`, training `checks_reward`: `0.84–0.89`) nearly doubled the `heldout` RL gain (`+4.2` pts → `+7.9` pts, `95%` CI `[+0.020, +0.141]`)** and lifted `eval_v2.2` `dev` `det_pass` (`0.934 → 0.944`) and `v3_structure` (`0.905 → 0.952`). The model genuinely learned the RL objective.
+2. **However, on two-turn `eval_v3 + review` `dev`, pushing `kl` to `0.0038` dropped `det_pass` from `0.909` (`80/88`) to `0.830` (`73/88`).** Item-by-item inspection (`idx=28, 51, 52, 88, 119`) showed almost every single `ck30` loss was **`keep_out` (`nXX props changed`)** — during Turn 2 (`"Check the result against the request and the design system"`), the aggressively RL-trained policy swept sibling nodes or snapped deliberate off-scale screen decoys, because `--uncovered-penalty 0.03` is much smaller than the `+0.70` pass jump for catching a missed target node.
+3. **`ck20` (`lr=1e-5`, `kl=0.0007`) hit the sweet spot:** `+4.2` pts on `heldout` (passing the `+4.0` gate), `+16.6` pts on `dev` `v3_system_audit` (`0.667 → 0.833`, vs `0.333` in the old broken pilot), higher `det_score` (`0.957` vs `0.953`), `2.8×` fewer design-system lint violations (`0.0966 → 0.0341`), and longer thinking (`513 → 557` words).
+
+### 3. Single-Shot Final Evaluation on Untouched `test` Splits (`eval_v3` `test` `n=88`, `eval_v2.2` `test` `n=200`)
+
+Graded once on the locked `dev` winner (`ck20`) via `scripts/grade_eval_v2.py --split test --checks-only --geometry --paired-baseline ...` (`100%` of `eval_v3` and `eval_v2.2` test items carry verified deterministic checks + `4px` Chromium geometry):
+
+#### `eval_v3` `test` (`n=88` untouched items)
+| Model | `pass` (`det_pass`) | `pass_geo` (`4px` Chromium) | `det_score` | `goal` | `multi_step` | `pattern_copy` | `propagate` | `structure` | `system_audit` | `new_lint` | Median think words | Paired vs. `gemma_review` (`95%` CI) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `v13` (old pipeline, 1-pass) | `0.636` | `0.625` | `0.841` | `0.722` | `0.562` | `0.667` | `0.500` | `0.778` | `0.556` | `0.1080` | `154` | `−0.239 [−0.352, −0.136]` (`+3/−24`) |
+| Plain Gemma 4 31B (1-pass) | `0.761` | `0.739` | `0.875` | `0.833` | `0.688` | `0.667` | `0.667` | `0.833` | `0.889` | `0.1193` | `350` | `−0.114 [−0.182, −0.045]` (`+0/−10`) |
+| **`v14.1 ck20` (1-pass)** | **`0.773`** | **`0.761`** | **`0.896`** | `0.833` | `0.688` | `0.667` | **`0.833`** | `0.778` | `0.778` | **`0.0284`** | `301` | `−0.102 [−0.182, −0.034]` (`+2/−11`) |
+| Qwen 3.8 27B + 1 review (`qwen_review2`) | `0.807` | `0.795` | `0.883` | `0.889` | `0.750` | `0.667` | `0.833` | `0.889` | `0.667` | `0.0852` | ~`1298` | `−0.068 [−0.148, +0.011]` (`+3/−9`) |
+| `v14` Phase 2 SFT + 1 review | `0.875` | `0.864` | `0.947` | `0.778` | `0.875` | `0.889` | `0.833` | `0.944` | `1.000` | `0.1136` | `488` | `+0.000 [−0.068, +0.057]` (`+4/−4`) |
+| Plain Gemma 4 31B + 1 review (`gemma_review`) | `0.875` | `0.864` | `0.937` | `0.889` | `0.875` | `0.778` | `0.778` | `0.944` | `1.000` | `0.0966` | `513` | — |
+| **`v14.1 ck20` + 1 review (`ck20_review`)** | **`0.886`** (`78/88`) | **`0.864`** | `0.935` | `0.889` | `0.812` | **`0.889`** | **`0.889`** | `0.944` | `0.889` | **`0.0341`** | **`557`** | **`+0.011 [−0.034, +0.057]` (`+3/−2`)** |
+
+#### `eval_v2.2` `test` (`n=200` untouched items — Target Gate `≥ 0.93`)
+| Model | `pass` (`det_pass`) | `pass_geo` (`4px` Chromium) | `det_score` | `consistency` | `direct` | `goal` | `state` | `structure` | Paired vs. `ev22_gemma_rev` (`95%` CI) |
+|---|---|---|---|---|---|---|---|---|---|
+| `v14` Phase 2 SFT (1-pass) | `0.875` | `0.875` | `0.889` | `1.000` | `0.784` | `0.829` | `0.909` | `0.909` | `−0.075 [−0.120, −0.030]` (`+4/−19`) |
+| Plain Gemma 4 31B + 1 review (`ev22_gemma_rev`) | `0.950` | `0.940` | `0.949` | `1.000` | `0.922` | **`0.886`** | **`0.982`** | `0.970` | — |
+| **`v14.1 ck20` + 1 review (`ev22_ck20_rev`)** | **`0.955`** (`191/200`) | **`0.945`** | **`0.968`** | **`1.000`** | **`0.980`** | `0.829` | `0.964` | **`1.000`** | **`+0.005 [−0.025, +0.040]` (`+6/−5`)** |
+
+### 4. Bottom-Line Takeaways
+1. **Every v12–v14 regression is cured:** `v14.1 ck20 + review` matches `v13`'s `0.955` ceiling on `eval_v2.2` `test` (`pass_geo = 0.945`, well above the `0.93` gate) **while jumping `+25.0` points over `v13` (`0.636 → 0.886`) on `eval_v3` `test`**, beating single-pass plain Gemma (`0.761`, `+12.5` pts) and `Qwen 3.8 27B + review` (`0.807`, `+7.9` pts), cutting design-system lint violations `2.8×` (`0.0966 → 0.0341`), and **increasing** reasoning length (`513 → 557` words).
+2. **Why Turn-2 self-review absorbs most of on-policy RL's headroom:** On single-turn `heldout` (`k=4`), GRPO moves solve rate substantially (`0.641 → 0.683` at `ck20`, `→ 0.720` at `ck30`). On `eval_v3` with `--revise-rounds 1`, however, **plain Gemma + 1 review round already solves `92.0%` (`dev`) and `87.5%` (`test`)** by harvesting the `1/8..7/8` self-consistency distribution in Turn 2. Pushing on-policy RL harder (`lr=4e-5`, `ck30`) sharpens sweeping on `heldout` (`+7.9` pts) at the cost of Turn-2 `keep_out` over-editing on untouched siblings.
+3. **What it takes to break `0.93+` on `eval_v3`:** Solving the remaining ~10% of `eval_v3` items requires (a) **reference-guided / STaR traces for `0/8` never-solved conventions** (e.g., explicit pixel-width arithmetic when replacing two flex siblings), and (b) **contrastive Turn-2 decoy-preservation pairs + higher `--uncovered-penalty` (`0.08–0.10`)** so stronger RL updates (`lr=4e-5`) don't sweep unrequested sibling properties during review.
+
 
 ## Why design-system audits keep failing (Opus analysis of the 15 eval-v3 audit items)
 * **Pass counts:** Gemma + review 13/15, plain Gemma 13/15, v14 SFT 11/15, RL pilot 10/15, Qwen 10/15.

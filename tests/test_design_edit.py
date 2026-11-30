@@ -539,3 +539,31 @@ def test_eval_sweep_helpers(tmp_path):
     assert "0.639" in rep.read_text()
 
 
+def test_grade_eval_v2_checks_only_and_null_cache():
+    import sys
+    from pathlib import Path
+    from unittest.mock import patch
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import grade_eval_v2
+
+    before = 'frame#n1 "Root" layout=col w=400\n  text#n2 "Title" text="Old" size=16 color=#111827'
+    row = {
+        "before": before,
+        "instruction": "Set title to New",
+        "criteria": '["Title says New"]',
+        "checks": '[{"node": "n2", "prop": "text", "eq": "New"}]',
+        "allowed": '["n2"]',
+        "design_system": "",
+        "kind": "v3_direct",
+    }
+    cache = {}
+    with patch.object(grade_eval_v2, "grade", return_value=None):
+        res = grade_eval_v2.grade_row(row, 'set n2 text="New"', cache, "dummy-judge")
+        assert res["pass"] is None
+        assert cache == {}  # failed judge call must never poison cache with None
+
+    det_ok = grade_eval_v2.grade_row(row, 'set n2 text="New"', cache, "dummy-judge", checks_only=True)
+    assert det_ok["pass"] is True and det_ok["det_pass"] is True
+    det_bad = grade_eval_v2.grade_row(row, 'set n2 text="Wrong"', cache, "dummy-judge", checks_only=True)
+    assert det_bad["pass"] is False and det_bad["det_pass"] is False
