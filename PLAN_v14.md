@@ -325,7 +325,7 @@ hf jobs uv run --flavor h200x2 --timeout 8h --secrets HF_TOKEN scripts/train_grp
 * **GRPO Checkpoints:**
   * `lr = 1e-5` (`6b0bbbbd54072e8b716fc933` → `mszarski/design-edit-grpo-gemma-v14-1-ckpt/checkpoint-{10,20}`): **`checkpoint-20` (`ck20`) selected on `dev` and published to `mszarski/design-edit-grpo-gemma-v14-1/adapter`**.
   * `lr = 4e-5` continuation from `ck20` (`6b0c90ae6c5d61fff18fef00` → `mszarski/design-edit-grpo-gemma-v14-1-lr4e5-ckpt` commits `ae24d4d045` = `ck30`, `2581da7fb6` = `ck40`; `ck30` mirrored to `mszarski/design-edit-grpo-gemma-v14-1-lr4e5-mirror/checkpoint-30`).
-* **Full Git Bundle Backup:** `mszarski/design-edit-repo` (private; see [`GIT_RESTORE.md`](GIT_RESTORE.md)).
+* **Full Git Bundle Backup:** `mszarski/design-edit-repo` (private; see [`scripts/backup_repo_to_hf.py`](scripts/backup_repo_to_hf.py)).
 
 ### 2. Checkpoint Selection on `heldout` (`n=101`, `k=4` at `T=1.0`) & `dev` Splits (`test` Untouched)
 

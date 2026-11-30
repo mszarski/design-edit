@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 sft-out/
 grpo-out/
+.pytest_cache/
