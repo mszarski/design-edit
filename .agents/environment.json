@@ -1,0 +1,3 @@
+{
+  "install": "pip install --no-input -q pytest 'datasets>=3.0' 'huggingface_hub>=0.34' playwright"
+}

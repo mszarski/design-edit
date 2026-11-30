@@ -31,7 +31,7 @@ _JS_BOXES = """() => {
   return out;
 }"""
 
-TOL = 1.0  # px
+TOL = 4.0  # px: overflows under ~4px are invisible and mostly inherited from the screens themselves (e.g. a 1px stroke)
 
 
 def _chromium() -> str | None:
@@ -42,8 +42,14 @@ def _chromium() -> str | None:
 
 
 class Renderer:
-    def __init__(self, width: int = 1280) -> None:
+    def __init__(self, width: int = 1280, recycle_every: int = 250, cache_size: int = 512) -> None:
+        from collections import OrderedDict
+
         self.width = width
+        self.recycle_every = recycle_every
+        self.cache_size = cache_size
+        self._calls = 0
+        self._issues_cache: OrderedDict[str, set[str]] = OrderedDict()
         self._pw = self._browser = self._page = None
 
     def __enter__(self) -> "Renderer":
@@ -52,7 +58,7 @@ class Renderer:
         self._pw = sync_playwright().start()
         exe = _chromium()
         self._browser = self._pw.chromium.launch(**({"executable_path": exe} if exe else {}),
-                                                 args=["--no-sandbox"])
+                                                 args=["--no-sandbox", "--disable-dev-shm-usage"])
         self._page = self._browser.new_page(viewport={"width": self.width, "height": 900})
         return self
 
@@ -62,11 +68,25 @@ class Renderer:
         if self._pw:
             self._pw.stop()
 
+    def _recycle_if_needed(self) -> None:
+        self._calls += 1
+        if self.recycle_every > 0 and self._calls % self.recycle_every == 0 and self._browser is not None:
+            if self._page is not None:
+                self._page.close()
+            self._page = self._browser.new_page(viewport={"width": self.width, "height": 900})
+
     def boxes(self, doc: Node) -> dict:
+        self._recycle_if_needed()
         self._page.set_content(to_html(doc))
         return self._page.evaluate(_JS_BOXES)
 
     def issues(self, doc: Node) -> set[str]:
+        from .schema import serialize
+
+        key = serialize(doc)
+        if key in self._issues_cache:
+            self._issues_cache.move_to_end(key)
+            return set(self._issues_cache[key])
         b = self.boxes(doc)
         root = b.get(doc["id"])
         out: set[str] = set()
@@ -92,6 +112,10 @@ class Renderer:
                     iy = min(A["y"] + A["h"], C["y"] + C["h"]) - max(A["y"], C["y"])
                     if ix > TOL and iy > TOL:
                         out.add(f"overlap:{min(a, c)}|{max(a, c)}")
+        if self.cache_size > 0:
+            self._issues_cache[key] = set(out)
+            if len(self._issues_cache) > self.cache_size:
+                self._issues_cache.popitem(last=False)
         return out
 
     def new_issues(self, before: Node, after: Node) -> set[str]:

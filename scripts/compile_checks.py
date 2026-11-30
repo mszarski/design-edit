@@ -35,7 +35,9 @@ SPEC = """Check language (JSON objects; all node ids refer to the design):
   {"order": ["n5", "n7"]}                                   siblings in this order
   {"same": ["n26", "n24"], "props": ["fill", "stroke"]}     these nodes end with equal values for these props
   {"count": {"type": "frame", "parent": "n4", "name_contains": "row"}, "eq": 3}
+  {"new_node": {...}, "after": "n12"}                       a new node directly after (or "before") sibling n12
   {"any": [<check>, <check>]}                              passes when any alternative passes
+  {"all": [<check>, <check>]}                              passes when every part passes (e.g. inside "any")
   {"judge": "<criterion text>"}                             only for genuinely subjective criteria
 Plus "allowed": every existing node id the edit may change (props, deletion, children order, moving). Include
 nodes whose change is clearly acceptable for the request (e.g. a button's label as well as its frame). New nodes
@@ -91,8 +93,8 @@ def _compile_one(row: dict) -> dict:
         except (json.JSONDecodeError, KeyError, TypeError, AssertionError):
             feedback = "\n\nYour previous reply was not valid JSON of the required shape."
             continue
-        ref = grade_checks(row["before"], patch, checks, allowed)
-        noop = grade_checks(row["before"], "", checks, allowed)
+        ref = grade_checks(row["before"], patch, checks, allowed, row.get("design_system"))
+        noop = grade_checks(row["before"], "", checks, allowed, row.get("design_system"))
         before = parse(row["before"])
         from design_edit.checks import eval_check
 

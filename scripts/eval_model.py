@@ -11,6 +11,7 @@
 #     "peft>=0.17",
 #     "kernels",
 #     "flash-linear-attention",
+#     "playwright",
 # ]
 # ///
 """Score a Hub model (e.g. the SFT checkpoint) on one or more dataset splits, greedy decoding.
@@ -47,10 +48,108 @@ def bootstrap(dataset_repo: str) -> None:
     sys.path.insert(0, str(Path(path) / "code"))
 
 
+_RENDERER = None
+ARGS = None
+
+
+def review_content(prompt: list, output: str):
+    """The review message; with --review-image also the rendered result (screenshot + close-up of the edit)."""
+    from design_edit.revise import _design_of, review_message
+
+    text = review_message(prompt, output)
+    if getattr(ARGS, "strict_review_scope", False):
+        text += ("\n\nImportant: do not fix or polish anything else you notice on the screen — pre-existing "
+                 "details or off-system values that the request did not ask about must stay untouched; remove "
+                 "any unrequested changes from your patch.")
+    if not ARGS.review_image:
+        return text
+    import base64
+
+    from design_edit.goal_reward import focus_node
+    from design_edit.schema import apply_patch, parse, strip_fences
+
+    global _RENDERER
+    if _RENDERER is None:
+        from design_edit.geometry import Renderer
+
+        _RENDERER = Renderer().__enter__()
+    design = _design_of(prompt)
+    try:
+        before = parse(design)
+        after = apply_patch(before, strip_fences(output).strip())
+    except Exception:  # noqa: BLE001  the text already explains the failure
+        return text
+    imgs = [_RENDERER.screenshot(after)]
+    fid = focus_node(before, after)
+    zoom = _RENDERER.crop(after, fid) if fid else None
+    if zoom:
+        imgs.append(zoom)
+    note = ("\n\nAttached: a screenshot of the design after your patch" +
+            (" and a 2x close-up of the edited area." if zoom else ".") +
+            " Use it only to check what YOUR PATCH did: is the request fully done, and did the patch itself cause "
+            "anything to break (clipping, overlap, misalignment, unreadable text)? Do not fix or polish anything "
+            "else you notice on the page: pre-existing details the request didn't ask about must stay exactly as "
+            "they are, even if you would design them differently.")
+    return [{"type": "text", "text": text + note}] + [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(b).decode()}}
+        for b in imgs]
+
+
+def _png_part(b: bytes) -> dict:
+    import base64
+
+    return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(b).decode()}}
+
+
+def _renderer():
+    global _RENDERER
+    if _RENDERER is None:
+        from design_edit.geometry import Renderer
+
+        _RENDERER = Renderer().__enter__()
+    return _RENDERER
+
+
+def with_first_image(prompt: list) -> list:
+    """The prompt with a screenshot of the original design attached to the user turn."""
+    from design_edit.revise import _design_of
+    from design_edit.schema import parse
+
+    design = _design_of(prompt)
+    if not design or not isinstance(prompt[-1]["content"], str):
+        return prompt
+    png = _renderer().screenshot(parse(design))
+    text = prompt[-1]["content"] + "\n\nAttached: a screenshot of the design as it is now (before your edit)."
+    return prompt[:-1] + [{"role": "user", "content": [{"type": "text", "text": text}, _png_part(png)]}]
+
+
+COMPLETENESS = ("Here is a screenshot of the design after your patch. Check ONE thing only: is any part of the request "
+                "still missing (an instance not updated, a requested element not added, a step not done)? If something "
+                "is missing, reply with your full patch plus the extra lines needed; keep every line of your patch "
+                "exactly as it is. If nothing is missing, reply with your patch unchanged. Do not change anything else.")
+
+
+def completeness_content(prompt: list, output: str):
+    from design_edit.revise import _design_of
+    from design_edit.schema import apply_patch, parse, strip_fences
+
+    try:
+        after = apply_patch(parse(_design_of(prompt)), strip_fences(output).strip())
+    except Exception:  # noqa: BLE001
+        return COMPLETENESS.replace("Here is a screenshot of the design after your patch. ", "")
+    return [{"type": "text", "text": COMPLETENESS}, _png_part(_renderer().screenshot(after))]
+
+
+CHECKLIST = ("Before writing the patch, think it through: (1) restate what the request requires, including implied "
+             "consequences; (2) list every element on the screen it affects, checking repeated components one by one; "
+             "(3) note the design-system values that apply; (4) write the patch; (5) check the patch against your list "
+             "and the design system, and fix anything missed or changed unnecessarily.")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", required=True)
-    ap.add_argument("--model", required=True)
+    ap.add_argument("--model", default="google/gemma-4-31B-it")
     ap.add_argument("--splits", default="test")
     ap.add_argument("--n", type=int, default=None, help="max rows per split")
     ap.add_argument("--batch", type=int, default=16)
@@ -62,27 +161,45 @@ def main() -> None:
                     help="upload eval JSONs here (prefixed by the model name) instead of to the model repo, e.g. for a third-party model")
     ap.add_argument("--multimodal", action="store_true",
                     help="transformers path for models that only load as AutoModelForMultimodalLM + AutoProcessor")
-    ap.add_argument("--max-new-tokens", type=int, default=320)
-    ap.add_argument("--max-model-len", type=int, default=4096, help="vLLM context (raise for reasoning runs)")
+    ap.add_argument("--max-new-tokens", type=int, default=4096)
+    ap.add_argument("--max-model-len", type=int, default=12288, help="vLLM context (fits large screens + review round)")
     ap.add_argument("--revise-rounds", type=int, default=0,
                     help="after answering, show the model the applied result and let it revise (vLLM path)")
     ap.add_argument("--vote", type=int, default=0,
                     help="sample this many answers (temperature 0.8) and keep the one most samples agree on (vLLM)")
     ap.add_argument("--keep-special-tokens", action="store_true",
-                    help="decode special tokens (needed to split Gemma 4 thinking from the answer)")
+                    help="decode special tokens (auto-enabled when thinking is active so Gemma <channel|> stays separable)")
+    ap.add_argument("--first-image", action="store_true",
+                    help="the first turn also shows a screenshot of the ORIGINAL design (before any edit)")
+    ap.add_argument("--completeness-check", action="store_true",
+                    help="after the review rounds, one more turn shows a screenshot of the result and asks only whether "
+                         "part of the request is missing; its patch is kept only if it contains every line of the "
+                         "previous patch (it may add, never change)")
+    ap.add_argument("--review-image", action="store_true",
+                    help="review rounds also show the rendered result: a screenshot of the edited design and a 2x "
+                         "close-up of the edited area (Chromium), so the model can see what its patch looks like")
+    ap.add_argument("--strict-review-scope", action="store_true",
+                    help="remind Turn-2 text review not to modify pre-existing off-system elements outside request scope")
+    ap.add_argument("--system-suffix", default="",
+                    help="text appended to the system prompt (vLLM path); 'checklist' = the built-in CHECKLIST")
     ap.add_argument("--tag", default="", help="subfolder for the result files, e.g. 'think' (keeps runs apart)")
     ap.add_argument("--adapter", default=None,
                     help="LoRA adapter(s) to merge into --model first, as <repo>/<subfolder>, comma-separated to stack (SFT,RL)")
     args = ap.parse_args()
+    global ARGS
+    ARGS = args
+    if args.review_image or args.first_image or args.completeness_check:
+        import subprocess
+
+        subprocess.run([sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"], check=True)
     bootstrap(args.dataset)
 
     out_repo, out_prefix, model_path = args.model, (args.tag + "/" if args.tag else ""), args.model
     if args.adapter:
-        # Merge on CPU and save locally, so the GPU is free for vLLM afterwards.
         from design_edit.lora import merge_adapter
 
         model_path = merge_adapter(args.model, args.adapter, "/tmp/merged_model")
-        repo, sub = args.adapter.split(",")[-1].strip().rsplit("/", 1)  # results go next to the last adapter
+        repo, sub = args.adapter.split(",")[-1].strip().rsplit("/", 1)
         out_repo, out_prefix = repo, sub + "/" + out_prefix
 
     import torch
@@ -91,58 +208,83 @@ def main() -> None:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from design_edit.evaluate import evaluate, format_report
-    from design_edit.schema import strip_fences
+    from design_edit.lora import stop_token_ids
+    from design_edit.schema import split_reasoning, strip_fences
 
-    tkw = {"enable_thinking": False} if args.no_think else {}
+    tkw = {"enable_thinking": not args.no_think}
     if args.template_kwargs:
         tkw.update(json.loads(args.template_kwargs))
+    thinking_on = bool(tkw.get("enable_thinking", not args.no_think))
+    keep_special = args.keep_special_tokens or thinking_on
 
     if args.vllm:
-        os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")  # no nvcc on the Jobs image
+        os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
         from vllm import LLM, SamplingParams
 
         llm = LLM(model=model_path, dtype="bfloat16", max_model_len=args.max_model_len, gpu_memory_utilization=0.9,
-                  limit_mm_per_prompt={"image": 0})
-        # Keep special tokens so channel-style reasoning (Gemma 4 thinking) stays separable from the answer.
+                  limit_mm_per_prompt={"image": 3 if (args.review_image or args.first_image or args.completeness_check) else 0})
         params = SamplingParams(temperature=0.0, max_tokens=args.max_new_tokens,
-                                skip_special_tokens=not args.keep_special_tokens)
+                                skip_special_tokens=not keep_special)
 
         def generate(prompts):
-            if args.vote > 1:  # self-consistency over the applied results (design_edit.vote)
+            if args.first_image:
+                prompts = [with_first_image(p) for p in prompts]
+            if args.system_suffix == "checklist":
+                args.system_suffix = CHECKLIST
+            if args.system_suffix:
+                prompts = [[{**m, "content": m["content"] + "\n\n" + args.system_suffix} if m["role"] == "system"
+                            else m for m in p] for p in prompts]
+            if args.vote > 1:
                 from design_edit.revise import _design_of
                 from design_edit.vote import vote
 
                 vparams = SamplingParams(n=args.vote, temperature=0.8, top_p=0.95, max_tokens=args.max_new_tokens,
-                                         skip_special_tokens=not args.keep_special_tokens, seed=0)
+                                         skip_special_tokens=not keep_special, seed=0)
                 outs = llm.chat(prompts, vparams, chat_template_kwargs=tkw, use_tqdm=False)
                 texts = []
                 for p, o in zip(prompts, outs):
-                    cands = [c.text for c in o.outputs]
+                    cands = [c.text if (c.finish_reason == "stop" or not thinking_on) else "" for c in o.outputs]
                     design = _design_of(p)
                     texts.append(cands[vote(design, cands)] if design else cands[0])
             else:
                 outs = llm.chat(prompts, params, chat_template_kwargs=tkw, use_tqdm=False)
-                texts = [o.outputs[0].text for o in outs]
+                # Guard Turn 1 against truncated reasoning (same failure mode as Turn 2 when <think> opens in prompt).
+                texts = [o.outputs[0].text if (o.outputs[0].finish_reason == "stop" or not thinking_on) else ""
+                         for o in outs]
             if not getattr(generate, "_shown", False):
                 generate._shown = True
                 for t in texts[:2]:
                     print("raw output sample:", repr(t[:200]), flush=True)
             for _ in range(args.revise_rounds):  # propose -> apply -> review -> revise
-                from design_edit.revise import review_message
-
-                convs = [p + [{"role": "assistant", "content": strip_fences(t)},
-                              {"role": "user", "content": review_message(p, t)}] for p, t in zip(prompts, texts)]
+                convs = [p + [{"role": "assistant", "content": strip_fences(t, require_closed_think=thinking_on)},
+                              {"role": "user", "content": review_content(p, t)}] for p, t in zip(prompts, texts)]
                 outs = llm.chat(convs, params, chat_template_kwargs=tkw, use_tqdm=False)
-                revised = [o.outputs[0].text for o in outs]
-                # a revision that comes back empty (e.g. reasoning ran out of tokens) keeps the previous answer
-                texts = [r if strip_fences(r).strip() else t for r, t in zip(revised, texts)]
+                revised = [o.outputs[0].text if o.outputs[0].finish_reason == "stop" else "" for o in outs]
+                texts = [r if strip_fences(r, require_closed_think=thinking_on).strip() else t
+                         for r, t in zip(revised, texts)]
+            if args.completeness_check:
+                convs = [p + [{"role": "assistant", "content": strip_fences(t, require_closed_think=thinking_on)},
+                              {"role": "user", "content": completeness_content(p, t)}] for p, t in zip(prompts, texts)]
+                outs = llm.chat(convs, params, chat_template_kwargs=tkw, use_tqdm=False)
+                added = 0
+                for k, o in enumerate(outs):
+                    if o.outputs[0].finish_reason != "stop" and thinking_on:
+                        continue
+                    new = strip_fences(o.outputs[0].text, require_closed_think=thinking_on).strip()
+                    old_lines = [x.strip() for x in strip_fences(texts[k], require_closed_think=thinking_on).strip().splitlines() if x.strip()]
+                    new_lines = {x.strip() for x in new.splitlines() if x.strip()}
+                    if new and old_lines and all(x in new_lines for x in old_lines) and len(new_lines) > len(old_lines):
+                        texts[k] = o.outputs[0].text
+                        added += 1
+                print(f"completeness check added lines to {added}/{len(texts)} answers", flush=True)
             return texts
     elif args.multimodal:
         from transformers import AutoModelForMultimodalLM, AutoProcessor
 
         proc = AutoProcessor.from_pretrained(model_path)
-        tok = getattr(proc, "tokenizer", proc)  # some repos ship only a tokenizer
+        tok = getattr(proc, "tokenizer", proc)
         tok.padding_side = "left"
+        eos_ids = stop_token_ids(tok)
         model = AutoModelForMultimodalLM.from_pretrained(model_path, device_map="auto").eval()
         print("loaded", type(model).__name__, "dtype", next(model.parameters()).dtype, flush=True)
 
@@ -151,25 +293,27 @@ def main() -> None:
             texts = [proc.apply_chat_template(p, tokenize=False, add_generation_prompt=True, **tkw) for p in prompts]
             enc = tok(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(model.device)
             out = model.generate(**enc, max_new_tokens=args.max_new_tokens, do_sample=False,
-                                 pad_token_id=tok.pad_token_id)
+                                 pad_token_id=tok.pad_token_id, eos_token_id=eos_ids or tok.eos_token_id)
             raw = tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=False)
             if not getattr(generate, "_shown", False):
                 generate._shown = True
                 print("prompt tail:", repr(texts[0][-300:]), flush=True)
                 for t in raw[:3]:
                     print("raw output sample:", repr(t[:600]), flush=True)
-            return raw  # strip_fences keeps only the answer segment
+            return raw
     else:
         tok = AutoTokenizer.from_pretrained(model_path)
         tok.padding_side = "left"
+        eos_ids = stop_token_ids(tok)
         model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.bfloat16, device_map="auto").eval()
 
         @torch.no_grad()
         def generate(prompts):
             texts = [tok.apply_chat_template(p, tokenize=False, add_generation_prompt=True, **tkw) for p in prompts]
             enc = tok(texts, return_tensors="pt", padding=True).to(model.device)
-            out = model.generate(**enc, max_new_tokens=320, do_sample=False, pad_token_id=tok.pad_token_id)
-            return tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+            out = model.generate(**enc, max_new_tokens=args.max_new_tokens, do_sample=False,
+                                 pad_token_id=tok.pad_token_id, eos_token_id=eos_ids or tok.eos_token_id)
+            return tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=not keep_special)
 
     overall = {}
     for split in args.splits.split(","):
@@ -179,6 +323,13 @@ def main() -> None:
         result = evaluate(ds, generate, batch_size=args.batch)
         print(f"\n=== {split} (n={len(ds)}) ===\n{format_report(result)}", flush=True)
         overall[split] = result["overall"]
+        outs = [r.get("output", "") for r in result.get("rows", [])]
+        if outs:
+            splits = [split_reasoning(o, require_closed_think=thinking_on) for o in outs]
+            think = sorted(len(th.split()) for th, _ in splits)
+            lines = sorted(len(ans.strip().splitlines()) for _, ans in splits)
+            overall[split] |= {"think_words_median": think[len(think) // 2], "patch_lines_median": lines[len(lines) // 2],
+                               "empty": sum(1 for _, ans in splits if not ans.strip())}
         path = f"eval_{split}.json"
         Path(path).write_text(json.dumps(result, indent=1))
         if not args.no_push:
@@ -188,7 +339,6 @@ def main() -> None:
             else:
                 upload_file(path_or_fileobj=path, path_in_repo=out_prefix + path, repo_id=out_repo)
     print("\nSUMMARY " + json.dumps(overall))
-    # vLLM engine processes can keep the job alive after all results are uploaded; exit hard.
     sys.stdout.flush()
     os._exit(0)
 

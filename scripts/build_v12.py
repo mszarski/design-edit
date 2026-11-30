@@ -49,7 +49,8 @@ def main() -> None:
         r = real[t["index"]]
         if not r["checks"]:
             continue
-        n_ok = sum(grade_checks(r["before"], strip_fences(s["text"]), r["checks"], r["allowed"])["pass"]
+        n_ok = sum(grade_checks(r["before"], strip_fences(s["text"]), r["checks"], r["allowed"],
+                                r.get("design_system"))["pass"]
                    for s in t["samples"])
         (mixed if 0 < n_ok < len(t["samples"]) else hard if n_ok == 0 else []).append(r)
         if n_ok == 0:
