@@ -1,13 +1,20 @@
 # design_edit: training a small design-editing model
 
-> **Reproducing or extending from scratch?** Read **[`PIPELINE.md`](PIPELINE.md)** (complete end-to-end architecture, CLI runbook, Gemma 4 / Unsloth QLoRA + two-turn review GRPO setup, and post-mortem of what was missed across v1–v14), **[`RECIPE.md`](RECIPE.md)** (short general method), and **[`AGENTS.md`](AGENTS.md)** (guardrails).
+> **Reproducing or extending from scratch?** Read **[`PIPELINE.md`](PIPELINE.md)** (complete end-to-end architecture, stage-by-stage walkthrough, CLI runbook, Gemma 4 / Unsloth QLoRA + two-turn review GRPO setup, and post-mortem of what was missed across v1–v14), **[`NEXT_STEPS.md`](NEXT_STEPS.md)** (prioritized `v15` roadmap), **[`RECIPE.md`](RECIPE.md)** (short general method), and **[`AGENTS.md`](AGENTS.md)** (guardrails).
 
 A small, open version of the recipe in Figma's
 ["How we're training a Figma-fluent editing model"](https://www.figma.com/blog/training-a-figma-fluent-editing-model/).
-It generates a large set of synthetic (design, request) → edit examples, runs SFT on an open model, then runs RL (GRPO)
-with a reward computed by actually applying each predicted edit to the design.
+It generates synthetic and LLM-authored `(design_system, design, request) → minimal edit patch` tasks, gates them with deterministic structural + Chromium geometry checks, and trains open reasoning models (`google/gemma-4-31B-it`) with two-turn self-review GRPO:
 
 ```
+Current v14.1 pipeline (see PIPELINE.md):
+  1. DSL + seeded design_system (schema.py, design_system.py) + hard benchmark gate FIRST (eval_v3/tool.py)
+  2. Disjoint prompt pool: procedural + v2.2-checked realistic + hard v3-style items w/ cross-family vetting
+  3. Base Gemma 4 31B thinking rollouts (k=8) ──► build_v14_rl.py (Turn-1 + Turn-2 review_repair / confirm)
+  4. Two-turn GRPO (train_grpo.py + lora.py: checks + DS lint + 4px Chromium geometry + subjective judge)
+  5. Gated selection on k=4 heldout & dev ──► single-shot test w/ --revise-rounds 1 (eval_v3: 0.886, v2.2: 0.955)
+
+Original v1 prototype (chronological log below):
 generator.py ──► designs ──► edits.py ──► (before, request, after) ──► schema.diff ──► reference patch
                                                      │
                        SFT (train_sft.py) ◄──────────┤
@@ -1445,24 +1452,12 @@ Fixing the silent reward/data bugs from `v12–v14` (preserving `"design_system"
    * Skip the PEFT model card when uploading adapters.
    * Compare models item by item. Most differences at this level are within ±2–4 points.
 
-### Next steps, in priority order
-- **Retrain without compressing reasoning, and check on v3.**
-  * Select median-length or longest correct traces, not the shortest.
-  * Add hard, multi-part and propagating items on large screens to SFT and RL (generated with the v3 authoring
-    workflow, from new seeds).
-  * Raise the RL token cap.
-  * Track thinking length and patch completeness per round.
-  * Pick checkpoints on v3 dev and report on v3 test, with v2.2 as a regression check.
-- **A harder eval (v3).** Eval v2.2 is nearly saturated at about 0.96. Write harder goal and structure requests,
-  multi-step edits and larger screens with the same conventions, blind Opus review and checks. Keep a held-out split.
-- **Fix `rewards.lint`** so it uses each item's design-system type scale and colours. It currently penalizes
-  system-correct answers in the RL reward and the trace filter.
-- **Apply the v2.2 conventions and fresh checks to the training set** (many training structure items have no checks,
-  so RL gets no signal there). Then run new training data for goal and structure requests through the SFT → RL recipe.
-- **Real designs** (Figma Community files through the REST API; needs a Figma token), for structures the generators
-  don't produce.
-- **Human-written requests**, as a held-out set at least, to check that paraphrased and templated phrasing isn't
-  inflating scores.
-- **A rendered (VLM) check** for goal requests, where the text criteria are the least reliable.
-- **A short RL run on top of v13 on re-picked prompts.** It is cheap, but expect at most about 1 point.
-- **Not worth repeating:** more RL steps on the current prompts, best-of-n voting, or a longer reasoning budget.
+### Next steps, in priority order (see [`NEXT_STEPS.md`](NEXT_STEPS.md))
+*(Completed in `v14`–`v14.1`: built blind-reviewed `eval_v3` + `4px` Chromium geometry, fixed design-system `rewards.lint` & column forwarding, re-gated training checks under `v2.2`/`v3` conventions, raised token caps with `--mask-truncated`, and trained two-turn self-review GRPO on `Gemma 4 31B` without reasoning compression — reaching **`0.886`** on `eval_v3` `test` and **`0.955`** on `eval_v2.2` `test`.)*
+
+1. **Capture `ck30`'s `+7.9` pt RL gain without Turn-2 `keep_out` over-editing:** raise `--uncovered-penalty` (`0.08–0.10`, or higher on Turn-2 rows) in `scripts/train_grpo.py` and add decoy-preservation Turn-2 review pairs in `scripts/build_v14_rl.py` so `lr=3e-5`–`4e-5` keeps its sweep gain without modifying untouched siblings.
+2. **Break the `0/8` never-solved ceiling (`multi_step`, `structure`, `system_audit`):** author contrastive hard items (`scripts/write_hard_items.py`) targeting component-spec vs. body type scale, flex/pixel width arithmetic, and dependent counter propagation, plus clean `--hint` guided traces strictly on `v3`-gated `0/8` items.
+3. **Cut serving latency & cost 3–5×:** post-train `google/gemma-4-26B-A4B-it` (4B active MoE via `design_edit/lora.py`'s 3D expert LoRA) with median-trace SFT → two-turn GRPO, and self-distill 2-turn verified edits into single-pass inference (`0.773 → 0.886` gap).
+4. **Train multimodal visual review jointly in two-turn RL:** pass rendered before/after crops (`design_edit/render.py`) in Turn-2 GRPO so the policy captures the `+12` pt `multi_step` visual lift without over-editing `system_audit` and `structure`.
+5. **Expand benchmark power & real-design transfer:** grow `eval_v3` `test` from `88` to `250+` blind-reviewed items, build a Figma REST API / DOM → DSL importer for `150–400`-node real trees, and add a held-out human-written request split.
+- **Not worth repeating:** more RL steps on saturated prompt pools, best-of-`N` majority voting, selection-biased cross-model `heldout` comparisons, or same-family writer + judge vetting.

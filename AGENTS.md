@@ -5,6 +5,7 @@ Before modifying training scripts, rewards, checks, or datasets in this reposito
 1. **[`PIPELINE.md`](PIPELINE.md)** — Complete end-to-end architecture, schemas, exact CLI runbook from scratch, and the 12-item post-mortem of bugs and statistical traps from rounds v1–v14.
 2. **[`eval_v3/CONVENTIONS.md`](eval_v3/CONVENTIONS.md)** & **[`eval_v3/SPEC.md`](eval_v3/SPEC.md)** — Grading rules and hard-item specification.
 3. **[`RECIPE.md`](RECIPE.md)** — Domain-general design principles.
+4. **[`NEXT_STEPS.md`](NEXT_STEPS.md)** — Prioritized post-`v14.1` (`v15`) roadmap, reward/data levers, and go/no-go gates.
 
 ## Non-Negotiable Guardrails
 

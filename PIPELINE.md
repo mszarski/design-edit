@@ -2,7 +2,7 @@
 
 This document explains how the entire **data generation → verification → trace sampling → SFT → two-turn review RL (GRPO) → evaluation** pipeline works, how every file and dataset schema fits together, **what went wrong across rounds v1–v14 (and why)**, and the exact commands and gates needed for another agent to reproduce or adapt the recipe from scratch.
 
-For the chronological experiment log see [`README.md`](README.md) and [`PLAN_v14.md`](PLAN_v14.md); for the short domain-general summary see [`RECIPE.md`](RECIPE.md).
+For the chronological experiment log see [`README.md`](README.md) and [`PLAN_v14.md`](PLAN_v14.md); for the short domain-general summary see [`RECIPE.md`](RECIPE.md); for the post-`v14.1` roadmap see [`NEXT_STEPS.md`](NEXT_STEPS.md).
 
 ---
 
@@ -60,18 +60,45 @@ flowchart TD
     end
 ```
 
+### Stage-by-Stage Pipeline Walkthrough (Data Generation → Training → Evaluation)
+
+1. **Representation & Seeded Design Systems (`schema.py`, `design_system.py`, `prompts.py`):**
+   - UI screens (`frame`, `text`, `rect`, `image`) serialize into a compact 1-line-per-node indented DSL with stable node IDs (`frame#n10 "Card" layout=col w=360 gap=16 pad=24 fill=#FFFFFF`).
+   - Models output only 5 deterministic patch ops (`set`, `unset`, `delete`, `move`, `insert`). `apply_patch` applies them to `before`, and `diff(before, after)` derives canonical reference patches by construction.
+   - Each screen is paired with a seeded `design_system` string defining brand/danger/surface/text hex tokens, `(size/weight)` type scales, spacing scales, corner radii, and component states (`primary`/`secondary`/`disabled` buttons, active/inactive tabs), giving state and audit requests exact ground truth.
+2. **Grading Primitives & Benchmark Gate (`checks.py`, `rewards.py`, `render.py`, `geometry.py`, `eval_v3/tool.py`):**
+   - **Structural checks (`grade_checks`):** Keep-in checks verify target properties, newly created nodes (`new_node` with `after`/`before` adjacency and `text_or_name` matching), deletions, sibling order, equality (`same`), counts, and `any`/`all` alternative branches; keep-out (`allowed`) and `uncovered_changes` penalize any unrequested edit, reorder, deletion, or child insertion outside allowed nodes. Scores are renormalized against the no-op (`before` scores `0.0`).
+   - **Design-system lint (`new_lint_issues`):** Reads each item's `design_system` to enforce contrast and type/spacing/radius scales while exempting `pattern_copy` clones that intentionally match pre-existing off-system elements.
+   - **Rendered `4px` geometry (`geometry.py`):** Renders `before` and `after` to Flexbox HTML in headless Chromium (~20 ms/design) and flags newly introduced `clip`, sibling `overlap`, `text_overflow`, and `offscreen` layout bugs.
+   - **Validator gate (`eval_v3/tool.py`):** Every benchmark and hard training item must prove that its reference passes, at least one distinct alternative passes, the unedited screen fails, and at least one plausible wrong trap patch fails `grade_checks`.
+3. **Disjoint Training Pool Generation & Cross-Family Vetting (`generator.py`, `recheck_train_real.py`, `write_hard_items.py`, `build_v14_train.py`):**
+   - Combines fast procedural forward + reverse-repair edits (`seeds 0..19999`), concrete realistic screens re-gated under `v2.2` conventions (`seeds 100000+`), and LLM-authored hard large-screen items (`seeds 60000+`, 45–110 nodes across 40 training-only screen types disjoint from `eval_v2.2` `9000+` and `eval_v3` `50000+`).
+   - Automated hard items are vetted by sampling `k=4` base answers and comparing `grade_checks` against a **cross-family** LLM judge (`openai/gpt-oss-120b` judging `DeepSeek-V4.1-Flash`-authored items); ~15–20% disagreement items are repaired or rejected by a blind reviewer agent.
+   - `build_v14_train.py` caps easy concrete items (`--max-concrete-ratio 1.0`) so short-thought local edits cannot dilute multi-step reasoning.
+4. **Rollout Sampling & Two-Turn RL Dataset Construction (`sample_traces.py`, `filter_traces.py`, `build_v14_rl.py`, `revise.py`):**
+   - `sample_traces.py` draws `k=8` thinking rollouts per prompt from `google/gemma-4-31B-it` (`T=1.0`, `4096` max tokens, `skip_special_tokens=False` to preserve `<channel|>` token `101`).
+   - For smaller/MoE bases whose zero-shot syntax validity is <85%, `filter_traces.py --select median --max-confirm-ratio 0.25` builds inference-matched SFT traces (`train_sft.py`); for `Gemma 4 31B-it` (>95% valid), training goes straight to GRPO.
+   - `build_v14_rl.py` drops `8/8` always-solved prompts, `0/8` never-solved prompts, and geometry-broken references, splits **by screen** into `train` (`436`) and `heldout` (`101`), and pairs Turn-1 `first` prompts with Turn-2 `review_repair` (flawed Turn-1 patch + `revise.review_message`) and `review_confirm` (passing Turn-1 patch + `review_message`) conversations so RL optimizes the exact 2-turn inference loop.
+5. **GRPO Training (`train_grpo.py`, `lora.py`):**
+   - Runs token-level DAPO/GRPO (`loss_type="dapo"`) with `lora.build_peft_config` targeting only the 7 decoder linear projections (`vision_tower`/`audio_tower` excluded; 3D `experts.*` targeted and `.*router.*` frozen on `26B-A4B` MoE), supporting either **1× H200 Unsloth 4-bit QLoRA** (`--unsloth`) or **2× H200 vLLM-server rollout mode** (`--vllm-server`).
+   - `schema.split_reasoning` splits completions on raw token IDs (`<channel|>` `101` or `</think>`), returning `""` on unclosed thoughts.
+   - Reward (`--reward checks --geometry --judge-subjective`) scores `-0.5` on invalid/DSL-violating patches and `0.7 * passed + 0.3 * score - 0.03 * uncovered - 0.05 * new_geo_issues` on valid patches (blocking `passed` on any new `4px` geometry defect, and calling cached parallel `openai/gpt-oss-120b` on `{"judge": ...}` criteria), with `--mask-truncated`, `beta=0.01`, `lr=1e-5` cosine schedule, `max_grad_norm=0.5`, and 16 prompts × 8 rollouts per step.
+6. **Gated Checkpoint Selection & Single-Shot Test Evaluation (`run_v14_1_eval_sweep.py`, `score_heldout.py`, `eval_model.py`, `grade_eval_v2.py`):**
+   - Checkpoints are materialized (`materialize_ckpts.py`), evaluated at `--max-new-tokens 8192 --max-model-len 20480 --revise-rounds 1`, and gated strictly on clean `k=4` `heldout` (`≥ +4.0` pts, thinking length within `±25%`) plus `eval_v3` `dev` and `eval_v2.2` `dev`.
+   - Only the single locked `dev` winner (`ck20`) is scored once on untouched `eval_v3` `test` and `eval_v2.2` `test` with paired bootstrap 95% confidence intervals.
+
 ### Core Modules (`design_edit/`)
 
 | Module | Responsibility |
 | :--- | :--- |
-| `design_edit/schema.py` | Node tree (`frame`, `text`, `rect`, `image`), 1-line-per-node indented DSL (`serialize` / `parse`), 5 patch ops (`set`, `unset`, `delete`, `move`, `insert`), `apply_patch`, canonical `diff(a, b)`, `strip_fences`, and `split_reasoning` (token-ID and delimiter splitting for `<channel|>` and `</think>`). |
+| `design_edit/schema.py` | Node tree (`frame`, `text`, `rect`, `image`), 1-line-per-node indented DSL (`serialize` / `parse`), 5 patch ops (`set`, `unset`, `delete`, `move`, `insert`), `apply_patch`, canonical `diff(a, b)`, `strip_fences`, and `split_reasoning` (token-ID and delimiter splitting for `<channel\|>` and `</think>`). |
 | `design_edit/design_system.py` | Deterministic `sample_design_system(seed)` and `render_design_system(ds)` defining brand/danger/neutral hex tokens, `(size/weight)` type scales, spacing scales, corner radii, and button/tab states so vague state requests ("disable Save", "make Delete destructive") have unambiguous ground truth. |
 | `design_edit/prompts.py` | `SYSTEM_PROMPT` specifying exact DSL properties and enum values (`layout=row\|col`, `align=start\|end\|center\|stretch`, `justify=start\|end\|center\|between` — explicitly preventing CSS `space-between` hallucinations). |
 | `design_edit/checks.py` | Machine-verifiable grading (`grade_checks`): **keep-in** conditions (`node`, `new_node` with `after`/`before`, `deleted`, `exists`, `order`, `same`, `count`, `any`, `all`, plus `{"judge": ...}` markers), **keep-out** (`allowed` node IDs — flagging deleted, moved, prop-changed, reordered, or newly-inserted children outside `allowed`), and `uncovered_changes` (changes on existing nodes that no check mentions). Score is renormalized against the unedited design so a no-op always scores `0.0`. |
 | `design_edit/rewards.py` | Effect-based reference scoring (`change_facts`, `fact_f1`, `relax` rules, `alts`), spatial `placement_violations`, design-system-aware `lint(doc, ds_text)`, and `new_lint_issues(before, after, ds_text)` (which exempts newly inserted `pattern_copy`/`duplicate` clones that match pre-existing off-system values on the screen). |
 | `design_edit/render.py` & `geometry.py` | Renders DSL trees to Flexbox HTML in headless Chromium (Playwright) and detects **newly introduced** layout defects (`clip`, `overlap`, `text_overflow`, `offscreen`) at a `4px` tolerance (`TOL = 4.0`). |
 | `design_edit/revise.py` | Constructs the Turn-2 self-review user message (`review_message`): applies the model's Turn-1 patch and shows plain-English `describe_changes(before, after)` + `serialize(after)` (or the exact `PatchError` if invalid), asking the model to confirm or emit a corrected complete patch relative to the original design. |
-| `design_edit/lora.py` | `gemma-trainer` compliant PEFT `build_peft_config` (scoping to the 7 decoder linear layers, excluding frozen `vision_tower`/`audio_tower`, and targeting 3D `experts.*` while freezing `.*router.*` on `26B-A4B` MoE), `build_bnb_config`, `load_unsloth_model` (`FastVisionModel`), `stop_token_ids` (including `<turn|>`), and `fp32`-safe multi-adapter `merge_adapter`. |
+| `design_edit/lora.py` | `gemma-trainer` compliant PEFT `build_peft_config` (scoping to the 7 decoder linear layers, excluding frozen `vision_tower`/`audio_tower`, and targeting 3D `experts.*` while freezing `.*router.*` on `26B-A4B` MoE), `build_bnb_config`, `load_unsloth_model` (`FastVisionModel`), `stop_token_ids` (including `<turn\|>`), and `fp32`-safe multi-adapter `merge_adapter`. |
 
 ---
 
