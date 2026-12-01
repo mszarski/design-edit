@@ -14,13 +14,14 @@ For the current end-to-end architecture and runbook see [`PIPELINE.md`](PIPELINE
 ### Diagnosis
 Pushing `lr` from `1e-5` (`ck20`, `kl ≈ 0.0007`) to `4e-5` (`ck30`, `kl ≈ 0.0038`) nearly doubled single-turn `heldout` gains (`+4.2` → **`+7.9` pts**, `95%` CI `[+0.020, +0.141]`) and lifted `v3_structure` (`0.905 → 0.952`) and `eval_v2.2` `dev` (`0.934 → 0.944`). Yet two-turn `eval_v3 + review` `dev` fell (`0.909 → 0.830`) almost exclusively on **`keep_out` (`nXX props changed`)**: during Turn 2 (`"Check the result against the request and the design system"`), `--uncovered-penalty 0.03` in `scripts/train_grpo.py` is much smaller than the `+0.70` binary pass jump from catching a missed target node, so an aggressive policy learns to sweep neighboring siblings and "fix" deliberate off-scale screen decoys.
 
-### Concrete Changes
-1. **Reward shaping (`scripts/train_grpo.py`, `design_edit/checks.py`):**
-   - Raise `--uncovered-penalty` to `0.08–0.10` (or apply a higher `--review-uncovered-penalty` when `turn != "first"`).
-   - Weight `keep_out` failures more strictly in the dense `0.3 * score` term so touching disallowed siblings costs more than the expected value of guessing at extra nodes.
-2. **Contrastive Turn-2 review prompts (`scripts/build_v14_rl.py`):**
-   - Increase the share of `review_confirm` and **decoy-preservation** `review_repair` rows (screens containing intentional off-scale elements outside the requested region, paired with Turn-1 over-edits that must be *reverted* in Turn 2).
-   - Evaluate with and without `--strict-review-scope` (`scripts/eval_model.py`) on `eval_v3` `dev`.
+### Concrete Changes (Implemented in `v15`)
+1. **Zero-`gpt-oss-120b` Deterministic Checks (`design_edit/checks.py`, `scripts/train_grpo.py`):**
+   - Recursive `strip_redundant_judge_checks()` removes all redundant `"judge"` markers (`55/55` in `train`, `2/2` nested in `heldout`), eliminating `100%` of external OpenRouter LLM judge calls during GRPO, trace filtering, and eval sweeps (`100%` reference pass, `100%` no-op `score=0.0`).
+2. **Stricter Over-Edit Reward Shaping (`scripts/train_grpo.py`):**
+   - Raised `--uncovered-penalty` from `0.03` to `0.10` and added `--keep-out-penalty 0.25` per disallowed `keep_out` mutation (`nXX props changed` / `deleted` / `children reordered`), making speculative Turn-2 sibling edits strictly negative EV.
+3. **Balanced Contrastive Turn-2 RL Datasets (`scripts/build_v14_rl.py`):**
+   - Added `synthesize_over_edit()` to generate `review_revert` decoy rows (`confirm_share=0.30`, `revert_share=0.20`).
+   - Built and pushed **`mszarski/design-edits-v15-rl-gemma`** (text + `--review-geometry`) and **`mszarski/design-edits-v15-rl-gemma-vision`** (Gemma 4 Vision `BEFORE | AFTER` `#id` diffs + `--review-geometry`): `527` `train` rows (`273` `first`, `139` `review_repair`, `60` `review_confirm`, `55` `review_revert`) + `101` `heldout` rows, `0` `"judge"` tags.
 
 ---
 
@@ -59,10 +60,16 @@ Production `v14.1` inference runs **two sequential 31B dense reasoning turns** (
 ### Diagnosis
 Zero-shot visual review experiments in [`PLAN_v14.md`](PLAN_v14.md) showed a consistent split: passing rendered before/after PNGs in Turn 2 lifted **`multi_step` by `+12` pts (`0.794 → 0.912`)** across every test, but hurt `system_audit` (`0.867 → 0.600`) and `structure` because the untuned model couldn't read exact hex/px tokens off a screenshot and impulsively "polished" unrequested visual details.
 
-### Concrete Changes
-- **Symbolic rendered layout feedback (implemented — `--review-geometry`):** `geometry.Renderer.describe_new_issues` + `revise.review_message(..., renderer=...)` now inject exact Chromium pixel overflow/clip/overlap deltas into Turn-2 review (`eval_model.py --revise-rounds 1 --review-geometry`, `sample_traces.py --review --review-geometry`, and `build_v14_rl.py --geometry`) while leaving clean edits untouched. Evaluate zero-shot on `ck20` (`eval_v3` `dev`) first.
-- **Multimodal `Before | After` crops in Two-Turn GRPO:** Render `[data-id]`-annotated before/after PNGs + 2× changed-region crops (`design_edit/render.py`) into the Turn-2 `review_repair` / `review_confirm` prompts in `scripts/build_v14_rl.py`.
-- Train with `FastVisionModel` / VLM processor inputs in `scripts/train_grpo.py` (keeping `vision_tower` frozen via `lora.build_peft_config`) under the higher `--uncovered-penalty` from Priority 1, so the policy learns **when to trust the screenshot** (spatial alignment, clipping, visual hierarchy) and **when to trust the DSL text** (exact hex colors, font sizes, spacing tokens).
+### Concrete Changes & Zero-Shot `eval_v3` `dev` (`n=88`) Ablation
+- **Symbolic rendered layout feedback (implemented — `--review-geometry`):** `geometry.Renderer.describe_new_issues` + `revise.review_message(..., renderer=...)` inject exact Chromium pixel overflow/clip/overlap deltas into Turn-2 review. Zero-shot on `ck20` (`ck20_revgeo`), **`geo_issue_rate` drops from `0.011` to `0.000` (`0/88` layout defects)** with **`0.0` net `pass_geo` loss (`0.898` vs. `0.898`)** and zero regression across `goal`, `multi_step`, `pattern_copy`, `propagate`, and `system_audit`.
+- **Side-by-side `BEFORE | AFTER` `#id` visual diff (implemented — `--review-image` / `--vision`):** `render.to_diff_html` + `geometry.Renderer.diff_screenshot` render zero-layout-shift `#nXX` pill overlays on changed `AFTER` nodes (`max_soft_tokens=560`, `image`-before-`text` ordering per Gemma 4 Vision). Zero-shot on text-trained `ck20` (`ck20_visdiff`), the visual diff **fixes two `v3_structure` `keep_out` failures (`a1i15`, `a2i10`)** that neither `ck20_review` nor `ck20_revgeo` solved, keeps `system_audit = 0.833` and `geo_issue_rate = 0.000`, while over-conservatively reverting legitimate cascading/consistency badges on `4` items (`+2/-5` before multimodal RL calibration).
+- **4-Way `eval_v3` `dev` (`n=88`, `--checks-only --geometry`) Summary:**
+  - `gemma_review` (plain Gemma 4 31B + text review): `det_pass = 0.920`, `geo_issue_rate = 0.011`, `pass_geo = 0.909`, `system_audit = 0.667`
+  - `ck20_review` (`v14.1 ck20` + text review): `det_pass = 0.909`, `geo_issue_rate = 0.011`, `pass_geo = 0.898`, `system_audit = 0.833`
+  - `ck20_revgeo` (`v14.1 ck20` + `--review-geometry`): `det_pass = 0.898`, **`geo_issue_rate = 0.000`**, **`pass_geo = 0.898`**, `system_audit = 0.833`
+  - `ck20_visdiff` (`v14.1 ck20` + Gemma 4 Vision diff, zero-shot pre-RL): `det_pass = 0.875`, **`geo_issue_rate = 0.000`**, `pass_geo = 0.875`, `system_audit = 0.833` (`+2` `keep_out` structure wins / `-5` uncalibrated badge reverts)
+- **Next Execution Step — Short Multimodal GRPO Calibration (`15–20` steps from `ck20` on `1× H200`):**
+  - Fine-tune from `mszarski/design-edit-grpo-gemma-v14-1` (`adapter`) on `mszarski/design-edits-v15-rl-gemma-vision` with `--vision --max-soft-tokens 560 --geometry --uncovered-penalty 0.10 --keep-out-penalty 0.25 --lr 2e-5 --max-steps 20` (keeping `vision_tower` frozen via `lora.build_peft_config`) so the policy calibrates `review_confirm` vs. `review_revert` on `#id` badges while preserving `geo_issue_rate = 0.000`.
 
 ---
 
