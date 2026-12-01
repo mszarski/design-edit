@@ -92,23 +92,36 @@ def synthesize_over_edit(before_doc: Node, good_patch: str, allowed: list[str] |
         return None
 
 
+def normalize_mm_prompt(prompt: list[dict]) -> list[dict]:
+    """Ensure every message in a multimodal dataset split uses a uniform ``list[dict]`` content schema for PyArrow."""
+    out = []
+    for m in prompt:
+        c = m["content"]
+        if isinstance(c, str):
+            blocks = [{"type": "text", "text": c}]
+        else:
+            blocks = [{"type": b.get("type", "text"), "text": b.get("text")} for b in c]
+        out.append({"role": m["role"], "content": blocks})
+    return out
+
+
 def _attach_vision_diff(prompt: list[dict], before_text: str, draft_patch: str, renderer) -> tuple[list[dict], list[bytes]]:
     """Attach side-by-side BEFORE | AFTER diff PNG (image-before-text for Gemma 4 Vision)."""
     if renderer is None:
-        return prompt, []
+        return normalize_mm_prompt(prompt), []
     try:
         b_doc = parse(before_text)
         a_doc = apply_patch(b_doc, draft_patch)
         png = renderer.diff_screenshot(b_doc, a_doc)
     except Exception:  # noqa: BLE001
-        return prompt, []
+        return normalize_mm_prompt(prompt), []
     last = prompt[-1]
     txt = last["content"] if isinstance(last["content"], str) else ""
     mm_user = {
         "role": "user",
-        "content": [{"type": "image"}, {"type": "text", "text": txt + VISION_NOTE}],
+        "content": [{"type": "image", "text": None}, {"type": "text", "text": txt + VISION_NOTE}],
     }
-    return prompt[:-1] + [mm_user], [png]
+    return normalize_mm_prompt(prompt[:-1] + [mm_user]), [png]
 
 
 def build_rl_splits(
@@ -250,6 +263,7 @@ def build_rl_splits(
         for x in items:
             row = {k: x.get(k, "" if k != "base_solve_rate" else 0.0) for k in RL_COLS}
             if review_vision:
+                row["prompt"] = normalize_mm_prompt(row["prompt"])
                 row["images"] = x.get("images", [])
             out.append(row)
         return out

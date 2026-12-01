@@ -807,7 +807,10 @@ def test_strip_redundant_judge_diff_render_and_vision_rl(monkeypatch):
     assert {"first", "review_repair", "review_revert", "review_confirm"} <= turns
     rev_row = next(r for r in tr_vis if r["turn"] == "review_revert")
     assert rev_row["images"] == [b"DIFF_PNG_BYTES"]
-    assert rev_row["prompt"][-1]["content"][0] == {"type": "image"}
+    assert rev_row["prompt"][-1]["content"][0]["type"] == "image"
     assert rev_row["prompt"][-1]["content"][1]["type"] == "text"
+    from datasets import Dataset
+    ds_arrow = Dataset.from_list([{k: v for k, v in r.items() if k != "images"} for r in tr_vis])
+    assert len(ds_arrow) == len(tr_vis)
 
 
