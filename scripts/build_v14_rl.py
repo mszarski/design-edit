@@ -116,50 +116,49 @@ def build_rl_splits(
                     flawed_by_idx[idx] = flawed
                 if good:
                     good_by_idx[idx] = good
+        # Split heldout by screen (or item_id fallback) so train and heldout never share a screen.
+        by_screen: dict[str, list[dict]] = defaultdict(list)
+        for c in candidates:
+            skey = str(c.get("screen") or c.get("item_id") or c["_idx"])
+            by_screen[skey].append(c)
+
+        screens = sorted(by_screen, key=lambda s: hashlib.sha1(f"{seed}:{s}".encode()).hexdigest())
+        heldout_raw, train_t1 = [], []
+        for s in screens:
+            grp = by_screen[s]
+            if len(heldout_raw) < n_heldout and len(candidates) - (len(heldout_raw) + len(grp)) >= max(1, len(grp)):
+                heldout_raw.extend(grp)
+            else:
+                train_t1.extend(grp)
+
+        rng = random.Random(seed)
+        review_repair, review_confirm = [], []
+        if include_review_turns and train_t1:
+            for r in train_t1:
+                idx = r["_idx"]
+                p0 = r["prompt"]
+                if idx in flawed_by_idx:
+                    draft = strip_fences(rng.choice(flawed_by_idx[idx])).strip()
+                    conv = p0 + [{"role": "assistant", "content": draft},
+                                 {"role": "user", "content": review_message(p0, draft, renderer=renderer)}]
+                    review_repair.append({**r, "prompt": conv, "turn": "review_repair"})
+                if idx in good_by_idx:
+                    draft_ok = strip_fences(rng.choice(good_by_idx[idx])).strip()
+                    conv_ok = p0 + [{"role": "assistant", "content": draft_ok},
+                                    {"role": "user", "content": review_message(p0, draft_ok, renderer=renderer)}]
+                    review_confirm.append({**r, "prompt": conv_ok, "turn": "review_confirm"})
+
+            rng.shuffle(review_repair)
+            rng.shuffle(review_confirm)
+            target_rev = int(len(train_t1) * review_ratio)
+            n_conf = min(len(review_confirm), int(target_rev * confirm_share))
+            n_rep = min(len(review_repair), max(0, target_rev - n_conf))
+            review_rows = review_repair[:n_rep] + review_confirm[:n_conf]
+        else:
+            review_rows = []
     finally:
         if renderer is not None:
             renderer.__exit__(None, None, None)
-
-    # Split heldout by screen (or item_id fallback) so train and heldout never share a screen.
-    by_screen: dict[str, list[dict]] = defaultdict(list)
-    for c in candidates:
-        skey = str(c.get("screen") or c.get("item_id") or c["_idx"])
-        by_screen[skey].append(c)
-
-    screens = sorted(by_screen, key=lambda s: hashlib.sha1(f"{seed}:{s}".encode()).hexdigest())
-    heldout_raw, train_t1 = [], []
-    for s in screens:
-        grp = by_screen[s]
-        if len(heldout_raw) < n_heldout and len(candidates) - (len(heldout_raw) + len(grp)) >= max(1, len(grp)):
-            heldout_raw.extend(grp)
-        else:
-            train_t1.extend(grp)
-
-    rng = random.Random(seed)
-    review_repair, review_confirm = [], []
-    if include_review_turns and train_t1:
-        for r in train_t1:
-            idx = r["_idx"]
-            p0 = r["prompt"]
-            if idx in flawed_by_idx:
-                draft = strip_fences(rng.choice(flawed_by_idx[idx])).strip()
-                conv = p0 + [{"role": "assistant", "content": draft},
-                             {"role": "user", "content": review_message(p0, draft)}]
-                review_repair.append({**r, "prompt": conv, "turn": "review_repair"})
-            if idx in good_by_idx:
-                draft_ok = strip_fences(rng.choice(good_by_idx[idx])).strip()
-                conv_ok = p0 + [{"role": "assistant", "content": draft_ok},
-                                {"role": "user", "content": review_message(p0, draft_ok)}]
-                review_confirm.append({**r, "prompt": conv_ok, "turn": "review_confirm"})
-
-        rng.shuffle(review_repair)
-        rng.shuffle(review_confirm)
-        target_rev = int(len(train_t1) * review_ratio)
-        n_conf = min(len(review_confirm), int(target_rev * confirm_share))
-        n_rep = min(len(review_repair), max(0, target_rev - n_conf))
-        review_rows = review_repair[:n_rep] + review_confirm[:n_conf]
-    else:
-        review_rows = []
 
     def clean(items: list[dict]) -> list[dict]:
         return [{k: x.get(k, "" if k != "base_solve_rate" else 0.0) for k in RL_COLS} for x in items]

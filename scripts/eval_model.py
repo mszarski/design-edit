@@ -53,10 +53,11 @@ ARGS = None
 
 
 def review_content(prompt: list, output: str):
-    """The review message; with --review-image also the rendered result (screenshot + close-up of the edit)."""
+    """The review message; with --review-geometry includes Playwright pixel diagnostics, and with --review-image screenshots."""
     from design_edit.revise import _design_of, review_message
 
-    text = review_message(prompt, output)
+    rend = _renderer() if getattr(ARGS, "review_geometry", False) else None
+    text = review_message(prompt, output, renderer=rend)
     if getattr(ARGS, "strict_review_scope", False):
         text += ("\n\nImportant: do not fix or polish anything else you notice on the screen — pre-existing "
                  "details or off-system values that the request did not ask about must stay untouched; remove "
@@ -178,6 +179,9 @@ def main() -> None:
     ap.add_argument("--review-image", action="store_true",
                     help="review rounds also show the rendered result: a screenshot of the edited design and a 2x "
                          "close-up of the edited area (Chromium), so the model can see what its patch looks like")
+    ap.add_argument("--review-geometry", action="store_true",
+                    help="review rounds run Playwright layout checks (geometry.Renderer) and include exact pixel "
+                         "clip/overlap/overflow diagnostics in review_message whenever the patch broke layout")
     ap.add_argument("--strict-review-scope", action="store_true",
                     help="remind Turn-2 text review not to modify pre-existing off-system elements outside request scope")
     ap.add_argument("--system-suffix", default="",
@@ -188,7 +192,7 @@ def main() -> None:
     args = ap.parse_args()
     global ARGS
     ARGS = args
-    if args.review_image or args.first_image or args.completeness_check:
+    if args.review_geometry or args.review_image or args.first_image or args.completeness_check:
         import subprocess
 
         subprocess.run([sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"], check=True)

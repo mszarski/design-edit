@@ -567,3 +567,140 @@ def test_grade_eval_v2_checks_only_and_null_cache():
     assert det_ok["pass"] is True and det_ok["det_pass"] is True
     det_bad = grade_eval_v2.grade_row(row, 'set n2 text="Wrong"', cache, "dummy-judge", checks_only=True)
     assert det_bad["pass"] is False and det_bad["det_pass"] is False
+
+
+def test_geometry_format_issue_details_and_describe_cache():
+    from design_edit.geometry import Renderer, format_issue_details
+    from design_edit.schema import parse
+
+    doc = parse(
+        'frame#n1 "Page" layout=col w=960\n'
+        '  frame#n2 "CardsRow" layout=row\n'
+        '    frame#n10 "StarterCard" layout=col w=280 h=180\n'
+        '      frame#n23 "ProBtn" layout=row w=264 h=38\n'
+        '      text#n25 "AnnualNote" text="Save 20% annually" w=140 size=12\n'
+        '    frame#n20 "ProCard" layout=col w=280 h=180\n'
+        '  frame#n30 "Modal" w=320'
+    )
+    boxes = {
+        "n1": {"x": 0, "y": 0, "w": 960, "h": 600, "sw": 960, "cw": 960, "sh": 600, "ch": 600, "parent": None, "text": False},
+        "n2": {"x": 32, "y": 80, "w": 560, "h": 180, "sw": 560, "cw": 560, "sh": 180, "ch": 180, "parent": "n1", "text": False},
+        "n10": {"x": 32, "y": 80, "w": 280, "h": 180, "sw": 280, "cw": 280, "sh": 180, "ch": 180, "parent": "n2", "text": False},
+        "n20": {"x": 296, "y": 80, "w": 280, "h": 180, "sw": 280, "cw": 280, "sh": 180, "ch": 180, "parent": "n2", "text": False},
+        "n23": {"x": 40, "y": 242, "w": 264, "h": 38, "sw": 264, "cw": 264, "sh": 38, "ch": 38, "parent": "n10", "text": False},
+        "n25": {"x": 40, "y": 120, "w": 140, "h": 18, "sw": 196, "cw": 140, "sh": 18, "ch": 18, "parent": "n10", "text": True},
+        "n30": {"x": 720, "y": 40, "w": 320, "h": 200, "sw": 320, "cw": 320, "sh": 200, "ch": 200, "parent": "n1", "text": False},
+    }
+    details = format_issue_details(
+        doc, boxes, {"clip:n23", "text_overflow:n25", "offscreen:n30", "overlap:n10|n20"}
+    )
+    assert len(details) == 4
+    assert 'clip:n23 (n23 "ProBtn" [w=264px, h=38px] overflows parent n10 "StarterCard" [w=280px, h=180px] on bottom by 20px)' == details[0]
+    assert 'offscreen:n30 (n30 "Modal" [x=720px, w=320px] extends past root n1 "Page" [w=960px] on right by 80px)' == details[1]
+    assert 'overlap:n10|n20 (siblings n10 "StarterCard" [x=32px..312px, y=80px..260px] and n20 "ProCard" [x=296px..576px, y=80px..260px] overlap by 16px x 180px)' == details[2]
+    assert 'text_overflow:n25 (n25 "AnnualNote" text scrollWidth=196px exceeds box width=140px by 56px)' == details[3]
+
+    # Verify Renderer.describe_new_issues reuses _boxes_cache with zero extra boxes() calls.
+    before_doc = parse('frame#n1 "Page" layout=col w=960\n  text#n25 "AnnualNote" text="Short" w=140 size=12')
+    after_doc = parse('frame#n1 "Page" layout=col w=960\n  text#n25 "AnnualNote" text="Save 20% annually" w=140 size=12')
+    rend = Renderer()
+    calls = []
+
+    def fake_boxes(d):
+        calls.append(d["id"])
+        is_long = "Save 20%" in str(d["children"][0]["props"].get("text", ""))
+        return {
+            "n1": {"x": 0, "y": 0, "w": 960, "h": 100, "sw": 960, "cw": 960, "sh": 100, "ch": 100, "parent": None, "text": False},
+            "n25": {"x": 0, "y": 0, "w": 140, "h": 18, "sw": 196 if is_long else 60, "cw": 140, "sh": 18, "ch": 18, "parent": "n1", "text": True},
+        }
+
+    rend.boxes = fake_boxes
+    assert rend.describe_new_issues(before_doc, before_doc) == []
+    assert len(calls) == 1  # cached on second lookup
+    out = rend.describe_new_issues(before_doc, after_doc)
+    assert len(out) == 1 and "exceeds box width=140px by 56px" in out[0]
+    assert len(calls) == 2  # only 1 render for after_doc; describe_new_issues reused _boxes_cache!
+
+
+def test_review_message_and_eval_model_review_geometry(monkeypatch):
+    import sys
+    import types
+    from pathlib import Path
+    from design_edit.revise import review_message
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import eval_model
+    from build_v14_rl import build_rl_splits
+
+    before = 'frame#n1 "Page" layout=col w=400\n  frame#n2 "Card" layout=col w=200 h=80\n    text#n3 "Label" text="Old" size=14'
+    prompt = [{"role": "system", "content": "sys"},
+              {"role": "user", "content": f"Design system:\nSpacing scale: 8, 16.\n\nDesign:\n{before}\n\nRequest: Update label"}]
+
+    class CleanRenderer:
+        def describe_new_issues(self, b, a):
+            return []
+
+    class BrokenLayoutRenderer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def new_issues(self, b, a):
+            from design_edit.schema import serialize
+            return {"clip:n3"} if "size=48" in serialize(a) else set()
+
+        def describe_new_issues(self, b, a):
+            if self.new_issues(b, a):
+                return ['clip:n3 (n3 "Label" [w=180px, h=64px] overflows parent n2 "Card" [w=200px, h=80px] on bottom by 16px)']
+            return []
+
+    class ExplodingRenderer:
+        def describe_new_issues(self, b, a):
+            raise RuntimeError("browser crashed")
+
+    plain = review_message(prompt, 'set n3 text="New"')
+    # Clean edit with renderer attached must be byte-for-byte identical to plain review_message!
+    assert review_message(prompt, 'set n3 text="New"', renderer=CleanRenderer()) == plain
+    # Renderer crash must degrade gracefully to plain review_message.
+    assert review_message(prompt, 'set n3 text="New"', renderer=ExplodingRenderer()) == plain
+
+    # Layout-breaking patch receives exact Chromium pixel diagnostics in Turn-2 review_message.
+    with_geo = review_message(prompt, 'set n3 text="New" size=48', renderer=BrokenLayoutRenderer())
+    assert "Layout issues introduced by your patch (rendered in Chromium):" in with_geo
+    assert 'overflows parent n2 "Card" [w=200px, h=80px] on bottom by 16px' in with_geo
+    assert "Fix the layout issues your patch introduced without changing unrelated elements." in with_geo
+
+    # Verify eval_model.review_content wires --review-geometry cleanly without turning on multimodal images.
+    monkeypatch.setattr(eval_model, "_renderer", lambda: BrokenLayoutRenderer())
+    monkeypatch.setattr(eval_model, "ARGS", types.SimpleNamespace(
+        review_geometry=True, strict_review_scope=False, review_image=False
+    ))
+    rc = eval_model.review_content(prompt, 'set n3 text="New" size=48')
+    assert isinstance(rc, str) and "overflows parent n2" in rc
+
+    # Verify build_v14_rl --geometry threads renderer diagnostics into Turn-2 review_repair prompts.
+    import design_edit.geometry as geo_mod
+    monkeypatch.setattr(geo_mod, "Renderer", BrokenLayoutRenderer)
+    rows, traces = [], []
+    for i in range(4):
+        rows.append({
+            "prompt": prompt, "before": before, "after": before.replace('"Old"', '"New"'),
+            "relax": "[]", "kind": "v3_multi_step", "instruction": "Update label",
+            "checks": '[{"node": "n3", "prop": "text", "eq": "New"}]', "allowed": '["n3"]',
+            "criteria": '["Label says New"]', "design_system": "Spacing scale: 8, 16.",
+            "screen": f"s_{i}", "item_id": f"id_{i}",
+        })
+        traces.append({
+            "index": i,
+            "samples": [
+                {"text": '<|channel>thought\nok<channel|>set n3 text="New"', "finished": True},
+                {"text": '<|channel>thought\nbig<channel|>set n3 text="New" size=48', "finished": True},
+            ],
+        })
+    tr, _ = build_rl_splits(rows, traces, n_heldout=1, include_review_turns=True, review_ratio=1.0,
+                            confirm_share=0.0, check_geometry=True, seed=3)
+    repairs = [r for r in tr if r["turn"] == "review_repair"]
+    assert repairs and "overflows parent n2" in repairs[0]["prompt"][-1]["content"]
+

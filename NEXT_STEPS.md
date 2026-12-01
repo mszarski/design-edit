@@ -60,7 +60,8 @@ Production `v14.1` inference runs **two sequential 31B dense reasoning turns** (
 Zero-shot visual review experiments in [`PLAN_v14.md`](PLAN_v14.md) showed a consistent split: passing rendered before/after PNGs in Turn 2 lifted **`multi_step` by `+12` pts (`0.794 → 0.912`)** across every test, but hurt `system_audit` (`0.867 → 0.600`) and `structure` because the untuned model couldn't read exact hex/px tokens off a screenshot and impulsively "polished" unrequested visual details.
 
 ### Concrete Changes
-- Render before/after PNGs + 2× changed-region crops (`design_edit/render.py`) into the Turn-2 `review_repair` / `review_confirm` prompts in `scripts/build_v14_rl.py`.
+- **Symbolic rendered layout feedback (implemented — `--review-geometry`):** `geometry.Renderer.describe_new_issues` + `revise.review_message(..., renderer=...)` now inject exact Chromium pixel overflow/clip/overlap deltas into Turn-2 review (`eval_model.py --revise-rounds 1 --review-geometry`, `sample_traces.py --review --review-geometry`, and `build_v14_rl.py --geometry`) while leaving clean edits untouched. Evaluate zero-shot on `ck20` (`eval_v3` `dev`) first.
+- **Multimodal `Before | After` crops in Two-Turn GRPO:** Render `[data-id]`-annotated before/after PNGs + 2× changed-region crops (`design_edit/render.py`) into the Turn-2 `review_repair` / `review_confirm` prompts in `scripts/build_v14_rl.py`.
 - Train with `FastVisionModel` / VLM processor inputs in `scripts/train_grpo.py` (keeping `vision_tower` frozen via `lora.build_peft_config`) under the higher `--uncovered-penalty` from Priority 1, so the policy learns **when to trust the screenshot** (spatial alignment, clipping, visual hierarchy) and **when to trust the DSL text** (exact hex colors, font sizes, spacing tokens).
 
 ---

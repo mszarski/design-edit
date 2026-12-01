@@ -41,6 +41,94 @@ def _chromium() -> str | None:
     return hits[-1] if hits else None
 
 
+def _px(v: float) -> str:
+    return f"{int(round(v))}px" if abs(v - round(v)) < 0.05 else f"{v:.1f}px"
+
+
+def format_issue_details(doc: Node, boxes: dict, issues: set[str]) -> list[str]:
+    """Format rendered geometry issues with exact pixel dimensions and overflow deltas."""
+    from .schema import index_nodes
+
+    if not issues:
+        return []
+    idx = index_nodes(doc)
+
+    def label(nid: str) -> str:
+        if nid in idx:
+            n = idx[nid][0]
+            return f'{nid} "{n["props"].get("name", n["type"])}"'
+        return nid
+
+    root = boxes.get(doc["id"])
+    lines: list[str] = []
+    for iss in sorted(issues):
+        if ":" not in iss:
+            lines.append(iss)
+            continue
+        kind, target = iss.split(":", 1)
+        if kind == "clip":
+            r = boxes.get(target)
+            p = boxes.get(r["parent"]) if (r and r.get("parent")) else None
+            if r and p:
+                sides = []
+                if p["x"] - r["x"] > TOL:
+                    sides.append(f"left by {_px(p['x'] - r['x'])}")
+                if p["y"] - r["y"] > TOL:
+                    sides.append(f"top by {_px(p['y'] - r['y'])}")
+                if (r["x"] + r["w"]) - (p["x"] + p["w"]) > TOL:
+                    sides.append(f"right by {_px((r['x'] + r['w']) - (p['x'] + p['w']))}")
+                if (r["y"] + r["h"]) - (p["y"] + p["h"]) > TOL:
+                    sides.append(f"bottom by {_px((r['y'] + r['h']) - (p['y'] + p['h']))}")
+                where = ", ".join(sides) if sides else "parent bounds"
+                lines.append(
+                    f"{iss} ({label(target)} [w={_px(r['w'])}, h={_px(r['h'])}] overflows parent "
+                    f"{label(r['parent'])} [w={_px(p['w'])}, h={_px(p['h'])}] on {where})"
+                )
+            else:
+                lines.append(iss)
+        elif kind == "text_overflow":
+            r = boxes.get(target)
+            if r and "sw" in r and "cw" in r:
+                lines.append(
+                    f"{iss} ({label(target)} text scrollWidth={_px(r['sw'])} exceeds box width={_px(r['cw'])} "
+                    f"by {_px(r['sw'] - r['cw'])})"
+                )
+            else:
+                lines.append(iss)
+        elif kind == "offscreen":
+            r = boxes.get(target)
+            if r and root:
+                sides = []
+                if root["x"] - r["x"] > TOL:
+                    sides.append(f"left by {_px(root['x'] - r['x'])}")
+                if (r["x"] + r["w"]) - (root["x"] + root["w"]) > TOL:
+                    sides.append(f"right by {_px((r['x'] + r['w']) - (root['x'] + root['w']))}")
+                where = ", ".join(sides) if sides else "viewport bounds"
+                lines.append(
+                    f"{iss} ({label(target)} [x={_px(r['x'])}, w={_px(r['w'])}] extends past root "
+                    f"{label(doc['id'])} [w={_px(root['w'])}] on {where})"
+                )
+            else:
+                lines.append(iss)
+        elif kind == "overlap" and "|" in target:
+            a, c = target.split("|", 1)
+            A, C = boxes.get(a), boxes.get(c)
+            if A and C:
+                ix = min(A["x"] + A["w"], C["x"] + C["w"]) - max(A["x"], C["x"])
+                iy = min(A["y"] + A["h"], C["y"] + C["h"]) - max(A["y"], C["y"])
+                lines.append(
+                    f"{iss} (siblings {label(a)} [x={_px(A['x'])}..{_px(A['x'] + A['w'])}, "
+                    f"y={_px(A['y'])}..{_px(A['y'] + A['h'])}] and {label(c)} "
+                    f"[x={_px(C['x'])}..{_px(C['x'] + C['w'])}, y={_px(C['y'])}..{_px(C['y'] + C['h'])}] "
+                    f"overlap by {_px(ix)} x {_px(iy)})"
+                )
+            else:
+                lines.append(iss)
+        else:
+            lines.append(iss)
+    return lines
+
+
 class Renderer:
     def __init__(self, width: int = 1280, recycle_every: int = 250, cache_size: int = 512) -> None:
         from collections import OrderedDict
@@ -50,6 +138,7 @@ class Renderer:
         self.cache_size = cache_size
         self._calls = 0
         self._issues_cache: OrderedDict[str, set[str]] = OrderedDict()
+        self._boxes_cache: OrderedDict[str, dict] = OrderedDict()
         self._pw = self._browser = self._page = None
 
     def __enter__(self) -> "Renderer":
@@ -86,6 +175,8 @@ class Renderer:
         key = serialize(doc)
         if key in self._issues_cache:
             self._issues_cache.move_to_end(key)
+            if key in self._boxes_cache:
+                self._boxes_cache.move_to_end(key)
             return set(self._issues_cache[key])
         b = self.boxes(doc)
         root = b.get(doc["id"])
@@ -114,12 +205,28 @@ class Renderer:
                         out.add(f"overlap:{min(a, c)}|{max(a, c)}")
         if self.cache_size > 0:
             self._issues_cache[key] = set(out)
+            self._boxes_cache[key] = b
             if len(self._issues_cache) > self.cache_size:
                 self._issues_cache.popitem(last=False)
+            if len(self._boxes_cache) > self.cache_size:
+                self._boxes_cache.popitem(last=False)
         return out
 
     def new_issues(self, before: Node, after: Node) -> set[str]:
         return self.issues(after) - self.issues(before)
+
+    def describe_new_issues(self, before: Node, after: Node) -> list[str]:
+        """Plain-English pixel diagnostics for layout defects introduced between ``before`` and ``after``."""
+        from .schema import serialize
+
+        new = self.new_issues(before, after)
+        if not new:
+            return []
+        key = serialize(after)
+        b = self._boxes_cache.get(key)
+        if b is None:
+            b = self.boxes(after)
+        return format_issue_details(after, b, new)
 
     def crop(self, doc: Node, node_id: str, scale: int = 2) -> bytes | None:
         """Close-up of one node (and its subtree) at ``scale``x, for judging subtle changes."""

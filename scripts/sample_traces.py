@@ -11,6 +11,7 @@
 #     "peft>=0.17",
 #     "kernels",
 #     "flash-linear-attention",
+#     "playwright",
 # ]
 # ///
 """Rejection-sampling data for reasoning SFT: k thinking traces per training request, each scored.
@@ -28,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -69,6 +71,8 @@ def main() -> None:
     ap.add_argument("--review", action="store_true",
                     help="review episodes: after each sample, show the applied result (design_edit.revise.review_message, "
                          "as eval_model.py --revise-rounds 1 does) and sample one review answer")
+    ap.add_argument("--review-geometry", action="store_true",
+                    help="with --review: include rendered Chromium pixel diagnostics in review_message when a patch breaks layout")
     ap.add_argument("--max-model-len", type=int, default=8192)
     ap.add_argument("--template-kwargs", default='{"enable_thinking": true}')
     ap.add_argument("--hint", action="store_true",
@@ -79,6 +83,8 @@ def main() -> None:
     ap.add_argument("--out-repo", required=True)
     ap.add_argument("--out-name", required=True)
     args = ap.parse_args()
+    if args.review_geometry:
+        subprocess.run([sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"], check=True)
     bootstrap(args.dataset)
     os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
 
@@ -108,39 +114,48 @@ def main() -> None:
     params = SamplingParams(n=args.k, temperature=args.temperature, top_p=0.95, max_tokens=args.max_new_tokens,
                             skip_special_tokens=False, seed=0)
     tkw = json.loads(args.template_kwargs)
-    out_path = Path(args.out_name)
-    with out_path.open("w") as f:
-        for start in range(0, len(ds), 512):
-            batch = ds.select(range(start, min(start + 512, len(ds))))
-            prompts = [hinted(r) if args.hint else r["prompt"] for r in batch]
-            outs = llm.chat(prompts, params, chat_template_kwargs=tkw, use_tqdm=False)
-            reviews = None
-            if args.review:
-                from design_edit.revise import review_message
-                from design_edit.schema import strip_fences
+    rend = None
+    if args.review and args.review_geometry:
+        from design_edit.geometry import Renderer
 
-                one = SamplingParams(n=1, temperature=args.temperature, top_p=0.95, max_tokens=args.max_new_tokens,
-                                     skip_special_tokens=False, seed=1)
-                convs = [p + [{"role": "assistant", "content": strip_fences(c.text)},
-                              {"role": "user", "content": review_message(p, c.text)}]
-                         for p, o in zip(prompts, outs) for c in o.outputs]
-                flat = llm.chat(convs, one, chat_template_kwargs=tkw, use_tqdm=False)
-                reviews = [flat[k * args.k:(k + 1) * args.k] for k in range(len(outs))]
-            for j, (r, o) in enumerate(zip(batch, outs)):
-                samples = []
-                for m, c in enumerate(o.outputs):
-                    s = score(r["before"], r["after"], c.text, r.get("relax"), r.get("alts"))
-                    smp = {"text": c.text, "finished": c.finish_reason == "stop", "valid": s.valid,
-                           "exact": s.exact, "f1": round(s.f1, 4), "tokens": len(c.token_ids)}
-                    if reviews is not None:
-                        rv = reviews[j][m].outputs[0]
-                        smp |= {"review_text": rv.text, "review_finished": rv.finish_reason == "stop",
-                                "review_tokens": len(rv.token_ids)}
-                    samples.append(smp)
-                f.write(json.dumps({"index": index[start + j],
-                                    "instruction": r["instruction"], "before": r["before"], "kind": r["kind"],
-                                    "samples": samples}) + "\n")
-            print(f"{min(start + 512, len(ds))}/{len(ds)} prompts", flush=True)
+        rend = Renderer().__enter__()
+    out_path = Path(args.out_name)
+    try:
+        with out_path.open("w") as f:
+            for start in range(0, len(ds), 512):
+                batch = ds.select(range(start, min(start + 512, len(ds))))
+                prompts = [hinted(r) if args.hint else r["prompt"] for r in batch]
+                outs = llm.chat(prompts, params, chat_template_kwargs=tkw, use_tqdm=False)
+                reviews = None
+                if args.review:
+                    from design_edit.revise import review_message
+                    from design_edit.schema import strip_fences
+
+                    one = SamplingParams(n=1, temperature=args.temperature, top_p=0.95, max_tokens=args.max_new_tokens,
+                                         skip_special_tokens=False, seed=1)
+                    convs = [p + [{"role": "assistant", "content": strip_fences(c.text)},
+                                  {"role": "user", "content": review_message(p, c.text, renderer=rend)}]
+                             for p, o in zip(prompts, outs) for c in o.outputs]
+                    flat = llm.chat(convs, one, chat_template_kwargs=tkw, use_tqdm=False)
+                    reviews = [flat[k * args.k:(k + 1) * args.k] for k in range(len(outs))]
+                for j, (r, o) in enumerate(zip(batch, outs)):
+                    samples = []
+                    for m, c in enumerate(o.outputs):
+                        s = score(r["before"], r["after"], c.text, r.get("relax"), r.get("alts"))
+                        smp = {"text": c.text, "finished": c.finish_reason == "stop", "valid": s.valid,
+                               "exact": s.exact, "f1": round(s.f1, 4), "tokens": len(c.token_ids)}
+                        if reviews is not None:
+                            rv = reviews[j][m].outputs[0]
+                            smp |= {"review_text": rv.text, "review_finished": rv.finish_reason == "stop",
+                                    "review_tokens": len(rv.token_ids)}
+                        samples.append(smp)
+                    f.write(json.dumps({"index": index[start + j],
+                                        "instruction": r["instruction"], "before": r["before"], "kind": r["kind"],
+                                        "samples": samples}) + "\n")
+                print(f"{min(start + 512, len(ds))}/{len(ds)} prompts", flush=True)
+    finally:
+        if rend is not None:
+            rend.__exit__(None, None, None)
     create_repo(args.out_repo, repo_type="dataset", private=True, exist_ok=True)
     upload_file(path_or_fileobj=str(out_path), path_in_repo=args.out_name, repo_id=args.out_repo, repo_type="dataset")
     print("uploaded", args.out_repo, args.out_name)

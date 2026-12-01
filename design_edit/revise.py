@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import re
 
+from typing import Any
+
 from .schema import PatchError, apply_patch, parse, serialize, strip_fences
 
 REVIEW = """I applied your patch. {outcome}
 
-Check the result against the request{ds}. If it fully and minimally does what was asked, reply with the same patch.
+Check the result against the request{ds}.{geo_fix} If it fully and minimally does what was asked, reply with the same patch.
 Otherwise reply with a corrected complete patch (relative to the ORIGINAL design). Reply with the patch only."""
 
 
@@ -28,20 +30,34 @@ def _design_of(prompt: list[dict]) -> str | None:
     return m.group(1) if m else None
 
 
-def review_message(prompt: list[dict], output: str) -> str:
+def review_message(prompt: list[dict], output: str, *, renderer: Any = None) -> str:
     from .goal_reward import describe_changes
 
     text = _design_of(prompt)
     ds = " and the design system" if "Design system:" in _text(prompt[-1]["content"]) else ""
     patch = strip_fences(output).strip()
     if text is None:
-        return REVIEW.format(outcome="", ds=ds)
+        return REVIEW.format(outcome="", ds=ds, geo_fix="")
     before = parse(text)
     if not patch:
-        return REVIEW.format(outcome="Your reply contained no patch, so nothing changed.", ds=ds)
+        return REVIEW.format(outcome="Your reply contained no patch, so nothing changed.", ds=ds, geo_fix="")
     try:
         after = apply_patch(before, patch)
     except (PatchError, ValueError, KeyError, IndexError) as e:
-        return REVIEW.format(outcome=f"It failed to apply: {e}. Nothing changed.", ds=ds)
+        return REVIEW.format(outcome=f"It failed to apply: {e}. Nothing changed.", ds=ds, geo_fix="")
     changes = describe_changes(before, after) or "(no changes)"
-    return REVIEW.format(outcome=f"Changes it made:\n{changes}\n\nResulting design:\n{serialize(after)}", ds=ds)
+    geo_block, geo_fix = "", ""
+    if renderer is not None:
+        try:
+            geo_lines = renderer.describe_new_issues(before, after)
+        except Exception:  # noqa: BLE001
+            geo_lines = []
+        if geo_lines:
+            geo_block = ("\n\nLayout issues introduced by your patch (rendered in Chromium):\n"
+                         + "\n".join(f"- {line}" for line in geo_lines))
+            geo_fix = " Fix the layout issues your patch introduced without changing unrelated elements."
+    return REVIEW.format(
+        outcome=f"Changes it made:\n{changes}{geo_block}\n\nResulting design:\n{serialize(after)}",
+        ds=ds,
+        geo_fix=geo_fix,
+    )
