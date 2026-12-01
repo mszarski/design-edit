@@ -174,6 +174,26 @@ def main() -> None:
         env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
         subprocess.run([sys.executable, "-c", code, args.model, args.sft_adapter], env=env, check=True)
         args.model = "/tmp/sft_merged"
+        if args.vision:
+            for fn in ("processor_config.json", "preprocessor_config.json"):
+                p_cfg = Path(args.model) / fn
+                if p_cfg.is_file():
+                    cfg_obj = json.loads(p_cfg.read_text())
+                    changed_cfg = False
+                    if "max_soft_tokens" in cfg_obj:
+                        cfg_obj["max_soft_tokens"] = args.max_soft_tokens
+                        changed_cfg = True
+                    if "image_seq_length" in cfg_obj:
+                        cfg_obj["image_seq_length"] = args.max_soft_tokens
+                        changed_cfg = True
+                    ip = cfg_obj.get("image_processor")
+                    if isinstance(ip, dict) and "max_soft_tokens" in ip:
+                        ip["max_soft_tokens"] = args.max_soft_tokens
+                        if "image_seq_length" in ip:
+                            ip["image_seq_length"] = args.max_soft_tokens
+                        changed_cfg = True
+                    if changed_cfg:
+                        p_cfg.write_text(json.dumps(cfg_obj, indent=2))
 
     import time
     import urllib.request
@@ -187,6 +207,8 @@ def main() -> None:
                      "--max-model-len", str(args.max_model_len), "--gpu-memory-utilization", "0.9"]
         if args.vision:
             serve_cmd += ["--limit-mm-per-prompt", '{"image": 2}']
+            if not Path(args.model).is_dir():
+                serve_cmd += ["--mm-processor-kwargs", json.dumps({"max_soft_tokens": args.max_soft_tokens})]
         server = subprocess.Popen(serve_cmd, env=env)
         os.environ["CUDA_VISIBLE_DEVICES"] = "0"  # trainer sees only GPU 0 (set before torch initializes CUDA)
         for _ in range(180):
