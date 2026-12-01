@@ -341,13 +341,21 @@ _EXTRA_DETERMINISTIC_BY_ITEM: dict[str, list[dict[str, Any]]] = {
 
 
 def strip_redundant_judge_checks(checks: list[dict] | str, item_id: str = "") -> str:
-    """Convert any item carrying deterministic checks + redundant ``{"judge": ...}`` markers to pure checks JSON.
+    """Recursively strip ``{"judge": ...}`` markers where deterministic checks already cover the item."""
 
-    ``"Nothing unrelated to the request changes."`` is already enforced deterministically by ``allowed`` (``keep_out``)
-    and ``uncovered_changes``, and the remaining v14 items already carry full deterministic ``checks`` alongside their
-    rubric summary line, eliminating any dependency on external ``gpt-oss-120b`` API calls during GRPO."""
+    def _clean_node(c: Any) -> Any:
+        if not isinstance(c, dict):
+            return c
+        if "judge" in c:
+            return None
+        for comb in ("all", "any"):
+            if comb in c and isinstance(c[comb], list):
+                kids = [x for x in (_clean_node(k) for k in c[comb]) if x is not None]
+                return {**c, comb: kids} if kids else None
+        return c
+
     parsed = json.loads(checks) if isinstance(checks, str) else list(checks or [])
-    det = [c for c in parsed if not (isinstance(c, dict) and "judge" in c)]
+    det = [x for x in (_clean_node(c) for c in parsed) if x is not None]
     for extra in _EXTRA_DETERMINISTIC_BY_ITEM.get(item_id or "", []):
         if extra not in det:
             det.append(extra)
