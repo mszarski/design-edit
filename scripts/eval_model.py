@@ -53,10 +53,14 @@ ARGS = None
 
 
 def review_content(prompt: list, output: str):
-    """The review message; with --review-geometry includes Playwright pixel diagnostics, and with --review-image screenshots."""
+    """The review message; with --review-geometry includes Playwright pixel diagnostics, and with --review-image
+    attaches an annotated side-by-side BEFORE | AFTER #id diff screenshot (ordered image-before-text for Gemma 4 Vision)."""
     from design_edit.revise import _design_of, review_message
 
-    rend = _renderer() if getattr(ARGS, "review_geometry", False) else None
+    use_geo = getattr(ARGS, "review_geometry", False) or (
+        getattr(ARGS, "review_image", False) and not getattr(ARGS, "no_review_geometry", False)
+    )
+    rend = _renderer() if use_geo else None
     text = review_message(prompt, output, renderer=rend)
     if getattr(ARGS, "strict_review_scope", False):
         text += ("\n\nImportant: do not fix or polish anything else you notice on the screen — pre-existing "
@@ -80,20 +84,28 @@ def review_content(prompt: list, output: str):
         after = apply_patch(before, strip_fences(output).strip())
     except Exception:  # noqa: BLE001  the text already explains the failure
         return text
-    imgs = [_RENDERER.screenshot(after)]
+    if getattr(ARGS, "raw_review_image", False):
+        imgs = [_RENDERER.screenshot(after)]
+    else:
+        imgs = [_RENDERER.diff_screenshot(before, after)]
     fid = focus_node(before, after)
     zoom = _RENDERER.crop(after, fid) if fid else None
     if zoom:
         imgs.append(zoom)
-    note = ("\n\nAttached: a screenshot of the design after your patch" +
-            (" and a 2x close-up of the edited area." if zoom else ".") +
-            " Use it only to check what YOUR PATCH did: is the request fully done, and did the patch itself cause "
-            "anything to break (clipping, overlap, misalignment, unreadable text)? Do not fix or polish anything "
-            "else you notice on the page: pre-existing details the request didn't ask about must stay exactly as "
-            "they are, even if you would design them differently.")
-    return [{"type": "text", "text": text + note}] + [
+    note = (
+        "\n\nAttached above: a side-by-side BEFORE | AFTER render of your patch with `#id` badges on changed elements "
+        "(green) and their immediate siblings (dashed)"
+        + (" plus a 2x close-up of the edited area." if zoom else ".")
+        + " Use the visual diff ONLY to verify: (1) every requested target/sibling was updated and properly aligned, "
+        "(2) no clipping/overlap/unreadable text was introduced, and (3) NO unrequested elements changed between BEFORE "
+        "and AFTER (if an unrequested element has a green box, revert it). Trust the DSL text for exact hex colors, "
+        "font sizes, and spacing tokens."
+    )
+    # gemma-trainer rule: always place image content blocks BEFORE text inside user turns.
+    return [
         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(b).decode()}}
-        for b in imgs]
+        for b in imgs
+    ] + [{"type": "text", "text": text + note}]
 
 
 def _png_part(b: bytes) -> dict:
@@ -112,7 +124,7 @@ def _renderer():
 
 
 def with_first_image(prompt: list) -> list:
-    """The prompt with a screenshot of the original design attached to the user turn."""
+    """The prompt with a screenshot of the original design attached before text in the user turn."""
     from design_edit.revise import _design_of
     from design_edit.schema import parse
 
@@ -120,11 +132,11 @@ def with_first_image(prompt: list) -> list:
     if not design or not isinstance(prompt[-1]["content"], str):
         return prompt
     png = _renderer().screenshot(parse(design))
-    text = prompt[-1]["content"] + "\n\nAttached: a screenshot of the design as it is now (before your edit)."
-    return prompt[:-1] + [{"role": "user", "content": [{"type": "text", "text": text}, _png_part(png)]}]
+    text = prompt[-1]["content"] + "\n\nAttached above: a screenshot of the design as it is now (before your edit)."
+    return prompt[:-1] + [{"role": "user", "content": [_png_part(png), {"type": "text", "text": text}]}]
 
 
-COMPLETENESS = ("Here is a screenshot of the design after your patch. Check ONE thing only: is any part of the request "
+COMPLETENESS = ("Above is a screenshot of the design after your patch. Check ONE thing only: is any part of the request "
                 "still missing (an instance not updated, a requested element not added, a step not done)? If something "
                 "is missing, reply with your full patch plus the extra lines needed; keep every line of your patch "
                 "exactly as it is. If nothing is missing, reply with your patch unchanged. Do not change anything else.")
@@ -137,8 +149,8 @@ def completeness_content(prompt: list, output: str):
     try:
         after = apply_patch(parse(_design_of(prompt)), strip_fences(output).strip())
     except Exception:  # noqa: BLE001
-        return COMPLETENESS.replace("Here is a screenshot of the design after your patch. ", "")
-    return [{"type": "text", "text": COMPLETENESS}, _png_part(_renderer().screenshot(after))]
+        return COMPLETENESS.replace("Above is a screenshot of the design after your patch. ", "")
+    return [_png_part(_renderer().screenshot(after)), {"type": "text", "text": COMPLETENESS}]
 
 
 CHECKLIST = ("Before writing the patch, think it through: (1) restate what the request requires, including implied "
@@ -177,11 +189,17 @@ def main() -> None:
                          "part of the request is missing; its patch is kept only if it contains every line of the "
                          "previous patch (it may add, never change)")
     ap.add_argument("--review-image", action="store_true",
-                    help="review rounds also show the rendered result: a screenshot of the edited design and a 2x "
-                         "close-up of the edited area (Chromium), so the model can see what its patch looks like")
+                    help="review rounds attach a side-by-side BEFORE | AFTER #id visual diff (plus 2x close-up and "
+                         "--review-geometry pixel diagnostics) ordered image-before-text for Gemma 4 Vision")
+    ap.add_argument("--raw-review-image", action="store_true",
+                    help="with --review-image: send an unannotated AFTER screenshot instead of the BEFORE | AFTER #id diff")
     ap.add_argument("--review-geometry", action="store_true",
                     help="review rounds run Playwright layout checks (geometry.Renderer) and include exact pixel "
                          "clip/overlap/overflow diagnostics in review_message whenever the patch broke layout")
+    ap.add_argument("--no-review-geometry", action="store_true",
+                    help="with --review-image: skip text Playwright geometry diagnostics")
+    ap.add_argument("--max-soft-tokens", type=int, default=560, choices=[70, 140, 280, 560, 1120],
+                    help="Gemma 4 Vision image token budget (560 keeps side-by-side #id badges sharp at low cost)")
     ap.add_argument("--strict-review-scope", action="store_true",
                     help="remind Turn-2 text review not to modify pre-existing off-system elements outside request scope")
     ap.add_argument("--system-suffix", default="",
@@ -192,7 +210,8 @@ def main() -> None:
     args = ap.parse_args()
     global ARGS
     ARGS = args
-    if args.review_geometry or args.review_image or args.first_image or args.completeness_check:
+    use_mm = args.review_image or args.first_image or args.completeness_check
+    if args.review_geometry or use_mm:
         import subprocess
 
         subprocess.run([sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"], check=True)
@@ -205,6 +224,26 @@ def main() -> None:
         model_path = merge_adapter(args.model, args.adapter, "/tmp/merged_model")
         repo, sub = args.adapter.split(",")[-1].strip().rsplit("/", 1)
         out_repo, out_prefix = repo, sub + "/" + out_prefix
+        if use_mm:
+            for fn in ("processor_config.json", "preprocessor_config.json"):
+                p_cfg = Path(model_path) / fn
+                if p_cfg.is_file():
+                    cfg_obj = json.loads(p_cfg.read_text())
+                    changed_cfg = False
+                    if "max_soft_tokens" in cfg_obj:
+                        cfg_obj["max_soft_tokens"] = args.max_soft_tokens
+                        changed_cfg = True
+                    if "image_seq_length" in cfg_obj:
+                        cfg_obj["image_seq_length"] = args.max_soft_tokens
+                        changed_cfg = True
+                    ip = cfg_obj.get("image_processor")
+                    if isinstance(ip, dict) and "max_soft_tokens" in ip:
+                        ip["max_soft_tokens"] = args.max_soft_tokens
+                        if "image_seq_length" in ip:
+                            ip["image_seq_length"] = args.max_soft_tokens
+                        changed_cfg = True
+                    if changed_cfg:
+                        p_cfg.write_text(json.dumps(cfg_obj, indent=2))
 
     import torch
     from datasets import load_dataset
@@ -226,7 +265,7 @@ def main() -> None:
         from vllm import LLM, SamplingParams
 
         llm = LLM(model=model_path, dtype="bfloat16", max_model_len=args.max_model_len, gpu_memory_utilization=0.9,
-                  limit_mm_per_prompt={"image": 3 if (args.review_image or args.first_image or args.completeness_check) else 0})
+                  limit_mm_per_prompt={"image": 3 if use_mm else 0})
         params = SamplingParams(temperature=0.0, max_tokens=args.max_new_tokens,
                                 skip_special_tokens=not keep_special)
 

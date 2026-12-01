@@ -704,3 +704,110 @@ def test_review_message_and_eval_model_review_geometry(monkeypatch):
     repairs = [r for r in tr if r["turn"] == "review_repair"]
     assert repairs and "overflows parent n2" in repairs[0]["prompt"][-1]["content"]
 
+
+def test_strip_redundant_judge_diff_render_and_vision_rl(monkeypatch):
+    import sys
+    import types
+    from pathlib import Path
+    from design_edit.checks import grade_checks, strip_redundant_judge_checks
+    from design_edit.render import diff_highlight_ids, to_diff_html
+    from design_edit.schema import apply_patch, parse
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import eval_model
+    from build_v14_rl import build_rl_splits, synthesize_over_edit
+
+    # 1. Redundant judge tags stripped cleanly; f0029i1 gets deterministic accent/fill check.
+    raw_cks = '[{"node": "n2", "prop": "text", "eq": "New"}, {"judge": "Nothing unrelated to the request changes."}]'
+    cleaned = strip_redundant_judge_checks(raw_cks)
+    assert '"judge"' not in cleaned
+    f29 = strip_redundant_judge_checks('[{"node": "n50", "prop": "color", "eq": "#71717A"}, {"judge": "selected"}]', "f0029i1")
+    assert '"judge"' not in f29 and '"n45"' in f29
+
+    # 2. Annotated BEFORE | AFTER diff highlights changed, deleted, and sibling nodes.
+    before = parse(
+        'frame#n1 "Page" layout=col gap=16\n'
+        '  frame#n2 "Cards" layout=row gap=12\n'
+        '    frame#n10 "CardA" layout=col pad=16 fill=#FFFFFF\n'
+        '      text#n11 "TitleA" text="One" size=14 weight=400\n'
+        '    frame#n20 "CardB" layout=col pad=16 fill=#FFFFFF\n'
+        '      text#n21 "TitleB" text="Two" size=14 weight=400'
+    )
+    after = apply_patch(before, 'set n10 fill=#EEF2FF\ndelete n21\ninsert n10 1 text#n30 "Tag" text="New" size=12')
+    changed, deleted, siblings = diff_highlight_ids(before, after)
+    assert {"n10", "n30"} <= changed
+    assert deleted == {"n21"}
+    assert "n20" in siblings
+    diff_html = to_diff_html(before, after)
+    assert "BEFORE (Original" in diff_html and "AFTER (Your patch" in diff_html
+    assert "n10" in diff_html and "n30" in diff_html and "n20" in diff_html
+
+    # 3. eval_model --review-image uses diff_screenshot and places image blocks BEFORE text (gemma-trainer rule).
+    class FakeDiffRenderer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def new_issues(self, b, a):
+            return set()
+
+        def describe_new_issues(self, b, a):
+            return []
+
+        def diff_screenshot(self, b, a):
+            return b"DIFF_PNG_BYTES"
+
+        def crop(self, d, fid):
+            return b"CROP_PNG_BYTES"
+
+    b_str = 'frame#n1 "Page" layout=col gap=16\n  frame#n2 "DecoyBar" layout=row pad=12\n  text#n3 "Title" text="Old" size=16 weight=400'
+    prompt = [{"role": "system", "content": "sys"},
+              {"role": "user", "content": f"Design system:\nSpacing scale: 8, 16.\n\nDesign:\n{b_str}\n\nRequest: Set title to New"}]
+    monkeypatch.setattr(eval_model, "_renderer", lambda: FakeDiffRenderer())
+    monkeypatch.setattr(eval_model, "_RENDERER", FakeDiffRenderer())
+    monkeypatch.setattr(eval_model, "ARGS", types.SimpleNamespace(
+        review_image=True, raw_review_image=False, review_geometry=False,
+        no_review_geometry=False, strict_review_scope=False,
+    ))
+    parts = eval_model.review_content(prompt, 'set n3 text="New"')
+    assert isinstance(parts, list) and parts[0]["type"] == "image_url" and parts[-1]["type"] == "text"
+    assert "side-by-side BEFORE | AFTER" in parts[-1]["text"]
+
+    # 4. build_v14_rl generates review_revert decoy rows, strips judge tags, and attaches Vision diff PNGs.
+    import design_edit.geometry as geo_mod
+    monkeypatch.setattr(geo_mod, "Renderer", FakeDiffRenderer)
+    over = synthesize_over_edit(parse(b_str), 'set n3 text="New"', '["n3"]', __import__("random").Random(0))
+    assert over is not None and "n2" in over
+    assert not grade_checks(b_str, over, '[{"node": "n3", "prop": "text", "eq": "New"}]', '["n3"]')["pass"]
+
+    rows, traces = [], []
+    p0 = [{"role": "system", "content": "sys"},
+          {"role": "user", "content": f"Design system:\nSpacing scale: 8, 16.\n\nDesign:\n{b_str}\n\nRequest: Set title to New"}]
+    for i in range(6):
+        rows.append({
+            "prompt": p0, "before": b_str, "after": b_str.replace('"Old"', '"New"'),
+            "relax": "[]", "kind": "v3_goal", "instruction": "Set title to New",
+            "checks": '[{"node": "n3", "prop": "text", "eq": "New"}, {"judge": "Nothing unrelated to the request changes."}]',
+            "allowed": '["n3"]', "criteria": '["Title says New"]',
+            "design_system": "Spacing scale: 8, 16.", "screen": f"sc_{i}", "item_id": f"it_{i}",
+        })
+        traces.append({
+            "index": i,
+            "samples": [
+                {"text": '<|channel>thought\nok<channel|>set n3 text="New"', "finished": True},
+                {"text": '<|channel>thought\nmiss<channel|>set n3 size=18', "finished": True},
+            ],
+        })
+    tr_vis, _ = build_rl_splits(rows, traces, n_heldout=1, include_review_turns=True, review_ratio=1.0,
+                                confirm_share=0.3, revert_share=0.3, review_vision=True, seed=5)
+    assert all('"judge"' not in r["checks"] for r in tr_vis)
+    turns = {r["turn"] for r in tr_vis}
+    assert {"first", "review_repair", "review_revert", "review_confirm"} <= turns
+    rev_row = next(r for r in tr_vis if r["turn"] == "review_revert")
+    assert rev_row["images"] == [b"DIFF_PNG_BYTES"]
+    assert rev_row["prompt"][-1]["content"][0] == {"type": "image"}
+    assert rev_row["prompt"][-1]["content"][1]["type"] == "text"
+
+

@@ -246,3 +246,14 @@ class Renderer:
         self._page.set_content(to_html(doc))
         el = self._page.query_selector(f'[data-id="{doc["id"]}"]')
         return (el or self._page).screenshot(type="png")
+
+    def diff_screenshot(self, before: Node, after: Node) -> bytes:
+        """Side-by-side BEFORE | AFTER PNG with ``#id`` overlays on changed nodes and their siblings."""
+        from .render import to_diff_html
+
+        if not hasattr(self, "_diff_page"):
+            ctx = self._browser.new_context(viewport={"width": max(2600, self.width * 2 + 80), "height": 1000})
+            self._diff_page = ctx.new_page()
+        self._diff_page.set_content(to_diff_html(before, after))
+        el = self._diff_page.query_selector("#diff-root")
+        return (el or self._diff_page).screenshot(type="png")

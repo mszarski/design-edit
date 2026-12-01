@@ -91,7 +91,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("outputs")
     ap.add_argument("data")
-    ap.add_argument("--judge", default="openai/gpt-oss-120b")
+    ap.add_argument("--judge", default="google/gemma-4-31B-it")
     ap.add_argument("--base-url", default="https://router.huggingface.co/v1")
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--out", default=None)

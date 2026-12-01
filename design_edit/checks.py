@@ -326,3 +326,32 @@ def uncovered_changes(before: Node | str, after: Node | str, checks: list[dict] 
             if (n["id"], prop) not in covered:
                 out.append(f"{n['id']}.{prop}")
     return out
+
+
+_EXTRA_DETERMINISTIC_BY_ITEM: dict[str, list[dict[str, Any]]] = {
+    "f0029i1": [
+        {
+            "any": [
+                {"node": "n45", "prop": "fill", "ne": "#FFFFFF"},
+                {"new_node": {"parent": "n45", "props": {"fill": "#4F46E5"}}},
+            ]
+        }
+    ],
+}
+
+
+def strip_redundant_judge_checks(checks: list[dict] | str, item_id: str = "") -> str:
+    """Convert any item carrying deterministic checks + redundant ``{"judge": ...}`` markers to pure checks JSON.
+
+    ``"Nothing unrelated to the request changes."`` is already enforced deterministically by ``allowed`` (``keep_out``)
+    and ``uncovered_changes``, and the remaining v14 items already carry full deterministic ``checks`` alongside their
+    rubric summary line, eliminating any dependency on external ``gpt-oss-120b`` API calls during GRPO."""
+    parsed = json.loads(checks) if isinstance(checks, str) else list(checks or [])
+    det = [c for c in parsed if not (isinstance(c, dict) and "judge" in c)]
+    for extra in _EXTRA_DETERMINISTIC_BY_ITEM.get(item_id or "", []):
+        if extra not in det:
+            det.append(extra)
+    if det:
+        return json.dumps(det)
+    return json.dumps(parsed)
+

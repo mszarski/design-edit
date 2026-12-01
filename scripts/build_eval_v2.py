@@ -119,7 +119,7 @@ designer fails. Reply with JSON only, e.g.
 {{"1": "PASS", "2": "FAIL"}}"""
 
 WRITER = "deepseek-ai/DeepSeek-V3.2"
-JUDGE = "openai/gpt-oss-120b"  # a different family from the writer, and a reasoning model
+JUDGE = "google/gemma-4-31B-it"  # cross-family from the DeepSeek writer, Apache-2.0 reasoning model
 
 
 def parse_json(text: str):

@@ -104,18 +104,24 @@ def main() -> None:
     ap.add_argument("--max-model-len", type=int, default=12288, help="vLLM context (prompt + review + completion)")
     ap.add_argument("--reward", choices=["reference", "rubric", "visual", "checks"], default="checks",
                     help="checks: deterministic keep-in/keep-out + ds-aware lint; reference: match labeled edit")
-    ap.add_argument("--judge-model", default="openai/gpt-oss-120b",
-                    help="cross-family LLM judge for rubric reward or --judge-subjective criteria")
+    ap.add_argument("--judge-model", default="google/gemma-4-31B-it",
+                    help="fallback LLM judge if --reward rubric or --judge-subjective is explicitly requested")
     ap.add_argument("--judge-subjective", action="store_true",
-                    help="checks reward: also grade {'judge': ...} criteria via --judge-model so goal items stay in RL")
+                    help="legacy flag: call --judge-model on {'judge': ...} tags (not needed: checks are deterministic)")
     ap.add_argument("--beta", type=float, default=0.01,
                     help="KL coefficient. 0.01-0.02 keeps the policy (incl. its thinking length) near the start model")
     ap.add_argument("--geometry", action="store_true",
                     help="checks reward: render before/after in Chromium (design_edit.geometry) and treat new clipping, "
                          "overlap, text overflow or off-page content as failing; -0.05 per new issue (max 4)")
-    ap.add_argument("--uncovered-penalty", type=float, default=0.0,
+    ap.add_argument("--uncovered-penalty", type=float, default=0.10,
                     help="checks reward: cost per property change on an existing node that no check mentions "
-                         "(checks.uncovered_changes), capped at 4 changes; e.g. 0.03")
+                         "(checks.uncovered_changes), capped at 4 changes; default 0.10")
+    ap.add_argument("--keep-out-penalty", type=float, default=0.25,
+                    help="checks reward: penalty subtracted whenever keep_out < 1.0 (disallowed node touched)")
+    ap.add_argument("--vision", action="store_true",
+                    help="enable Gemma 4 Vision multimodal GRPO via AutoProcessor (frozen vision_tower + max_soft_tokens)")
+    ap.add_argument("--max-soft-tokens", type=int, default=560, choices=[70, 140, 280, 560, 1120],
+                    help="Gemma 4 Vision image token budget per image (default 560)")
     ap.add_argument("--mask-truncated", action="store_true",
                     help="drop completions cut off at --max-completion-length from the loss, so long careful "
                          "reasoning isn't punished as a wrong answer")
@@ -177,8 +183,11 @@ def main() -> None:
     server = None
     if args.vllm_server:
         env = dict(os.environ, CUDA_VISIBLE_DEVICES="1", VLLM_USE_FLASHINFER_SAMPLER="0")
-        server = subprocess.Popen(["trl", "vllm-serve", "--model", args.model, "--tensor-parallel-size", "1",
-                                   "--max-model-len", str(args.max_model_len), "--gpu-memory-utilization", "0.9"], env=env)
+        serve_cmd = ["trl", "vllm-serve", "--model", args.model, "--tensor-parallel-size", "1",
+                     "--max-model-len", str(args.max_model_len), "--gpu-memory-utilization", "0.9"]
+        if args.vision:
+            serve_cmd += ["--limit-mm-per-prompt", '{"image": 2}']
+        server = subprocess.Popen(serve_cmd, env=env)
         os.environ["CUDA_VISIBLE_DEVICES"] = "0"  # trainer sees only GPU 0 (set before torch initializes CUDA)
         for _ in range(180):
             try:
@@ -193,10 +202,10 @@ def main() -> None:
 
     from datasets import load_dataset
     import torch
-    from transformers import AutoModelForMultimodalLM, AutoTokenizer
+    from transformers import AutoModelForMultimodalLM, AutoProcessor, AutoTokenizer
     from trl import GRPOConfig, GRPOTrainer
 
-    from design_edit.checks import grade_checks
+    from design_edit.checks import grade_checks, strip_redundant_judge_checks
     from design_edit.evaluate import evaluate, format_report
     from design_edit.leak import dsl_violations
     from design_edit.lora import build_bnb_config, build_peft_config, load_unsloth_model, stop_token_ids
@@ -212,10 +221,11 @@ def main() -> None:
         keep = set(args.kinds.split(","))
         train = train.filter(lambda r: r["kind"] in keep)
     train = train.shuffle(seed=1).select(range(min(args.n_prompts, len(train))))
-    keep_cols = [c for c in ("prompt", "before", "after", "relax", "kind", "instruction",
-                             "refs", "checks", "allowed", "design_system", "criteria")
+    keep_cols = [c for c in ("prompt", "images", "image", "before", "after", "relax", "kind", "instruction",
+                             "refs", "checks", "allowed", "design_system", "criteria", "item_id")
                  if c in train.column_names]
     train = train.select_columns(keep_cols)
+    use_vision = args.vision or ("images" in train.column_names) or ("image" in train.column_names)
 
     unsloth_proc = None
     peft_cfg = None
@@ -242,6 +252,18 @@ def main() -> None:
         tok = AutoTokenizer.from_pretrained(args.model)
         model_obj = args.model
         peft_cfg = build_peft_config(base_model, r=args.lora_r, dropout=0.0)
+
+    proc_for_trainer = tok
+    if use_vision:
+        proc_for_trainer = unsloth_proc if unsloth_proc is not None else AutoProcessor.from_pretrained(args.model)
+        img_proc = getattr(proc_for_trainer, "image_processor", None)
+        if img_proc is not None and hasattr(img_proc, "max_soft_tokens"):
+            img_proc.max_soft_tokens = args.max_soft_tokens
+            if hasattr(img_proc, "image_seq_length"):
+                img_proc.image_seq_length = args.max_soft_tokens
+        if hasattr(proc_for_trainer, "image_seq_length"):
+            proc_for_trainer.image_seq_length = args.max_soft_tokens
+        tok = getattr(proc_for_trainer, "tokenizer", tok)
 
     thinking_on = not args.no_think
 
@@ -275,8 +297,8 @@ def main() -> None:
         return res
 
     def checks_reward(completions, before, after, relax, completion_ids=None, **kw):
-        """0.7 * pass + 0.3 * no-op-renormalized keep-in/keep-out/lint score where the row has checks, else
-        exact/F1 against the reference; an invalid or unclosed-thought completion costs -0.5."""
+        """0.7 * pass + 0.3 * no-op-renormalized keep-in/keep-out/lint score minus uncovered/keep-out/geometry
+        penalties; 100% deterministic (redundant judge markers stripped via strip_redundant_judge_checks)."""
         from concurrent.futures import ThreadPoolExecutor as _Pool
 
         checks = kw.get("checks") or [""] * len(before)
@@ -284,32 +306,35 @@ def main() -> None:
         dss = kw.get("design_system") or [None] * len(before)
         instrs = kw.get("instruction") or [""] * len(before)
         crits = kw.get("criteria") or [None] * len(before)
+        item_ids = kw.get("item_id") or [""] * len(before)
         staged: list = []
         subj_todo: list[tuple[int, str, str, str | None, str, str | None]] = []
-        for idx, (c, tids, b, a, r, ch, al, ds_txt, ins, crit) in enumerate(zip(
-            completions, _ids_iter(completions, completion_ids), before, after, relax, checks, allowed, dss, instrs, crits
+        for idx, (c, tids, b, a, r, ch, al, ds_txt, ins, crit, it_id) in enumerate(zip(
+            completions, _ids_iter(completions, completion_ids), before, after, relax,
+            checks, allowed, dss, instrs, crits, item_ids
         )):
             t = extract_patch(c, tids)
             if not t.strip():
                 staged.append(-0.5)
                 continue
             if ch:
-                g = grade_checks(b, t, ch, al, ds_txt or None)
+                ch_clean = strip_redundant_judge_checks(ch, it_id or "")
+                g = grade_checks(b, t, ch_clean, al, ds_txt or None)
                 if not g["valid"]:
                     staged.append(-0.5)
                     continue
                 ok, n_new = g["pass"], 0
-                extra = 0.0
+                extra = args.keep_out_penalty if g["keep_out"] < 1.0 else 0.0
                 if args.uncovered_penalty:
                     try:
                         from design_edit.checks import uncovered_changes
 
                         bd0 = parse(b)
-                        ref_free = set(uncovered_changes(bd0, a, ch)) if (a and a.strip()) else set()
-                        n_unc = len(set(uncovered_changes(bd0, apply_patch(bd0, t), ch)) - ref_free)
-                        extra = args.uncovered_penalty * min(n_unc, 4)
+                        ref_free = set(uncovered_changes(bd0, a, ch_clean)) if (a and a.strip()) else set()
+                        n_unc = len(set(uncovered_changes(bd0, apply_patch(bd0, t), ch_clean)) - ref_free)
+                        extra += args.uncovered_penalty * min(n_unc, 4)
                     except Exception:  # noqa: BLE001
-                        extra = 0.0
+                        pass
                 if args.geometry:
                     try:
                         bd = parse(b)
@@ -317,7 +342,7 @@ def main() -> None:
                     except Exception as e:  # noqa: BLE001
                         print(f"geometry error: {type(e).__name__}: {e}", flush=True)
                     ok = ok and n_new == 0
-                if ok and args.judge_subjective and '"judge"' in ch:
+                if ok and args.judge_subjective and '"judge"' in ch_clean:
                     subj_todo.append((idx, b, t, ds_txt, ins, crit))
                 staged.append((ok, g["score"], n_new, extra))
             else:
@@ -489,7 +514,7 @@ def main() -> None:
     config = GRPOConfig(**grpo_kwargs)
     trainer = GRPOTrainer(
         model=model_obj,
-        processing_class=tok,
+        processing_class=proc_for_trainer,
         reward_funcs=[{"rubric": rubric_reward, "visual": visual_reward, "checks": checks_reward}.get(args.reward, patch_reward),
                       valid_reward],
         train_dataset=train,

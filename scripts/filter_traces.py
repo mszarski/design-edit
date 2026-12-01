@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from design_edit.checks import grade_checks  # noqa: E402
+from design_edit.checks import grade_checks, strip_redundant_judge_checks  # noqa: E402
 from design_edit.schema import split_reasoning, strip_fences  # noqa: E402
 
 LEAK = re.compile(r"\bhint\b|private note|\bnote\b says|reference (answer|patch|solution)|given answer|correct answer|i.m ignoring|"
@@ -49,8 +49,8 @@ def main() -> None:
                     help="traces from sample_traces.py --review: build balanced two-turn rows (see review_rows)")
     ap.add_argument("--max-confirm-ratio", type=float, default=0.25,
                     help="--review: max ratio of rubber-stamp 'confirmed' review rows to 'fixed' review rows")
-    ap.add_argument("--judge", default="openai/gpt-oss-120b",
-                    help="--review: cross-family judge for items whose checks include {'judge': ...} criteria")
+    ap.add_argument("--judge", default="google/gemma-4-31B-it",
+                    help="--review: fallback cross-family judge if any legacy item lacks deterministic checks")
     args = ap.parse_args()
     if args.review:
         return review_rows(args)
@@ -108,10 +108,11 @@ def review_rows(args) -> None:
         patch = patch.strip()
         if not patch or not r.get("checks"):
             return False
-        g = grade_checks(r["before"], patch, r["checks"], r["allowed"], r.get("design_system"))
+        ch_clean = strip_redundant_judge_checks(r["checks"], r.get("item_id", ""))
+        g = grade_checks(r["before"], patch, ch_clean, r["allowed"], r.get("design_system"))
         if not g["pass"]:
             return False
-        if '"judge"' in r["checks"]:
+        if '"judge"' in ch_clean:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from build_eval_v2 import grade
             from design_edit.schema import apply_patch, parse
