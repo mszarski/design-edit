@@ -248,6 +248,10 @@ def main() -> None:
                  if c in train.column_names]
     train = train.select_columns(keep_cols)
     use_vision = args.vision or ("images" in train.column_names) or ("image" in train.column_names)
+    if use_vision:
+        from trl.trainer.utils import remove_none_values
+
+        train = train.with_transform(remove_none_values)
 
     unsloth_proc = None
     peft_cfg = None
@@ -285,6 +289,36 @@ def main() -> None:
                 img_proc.image_seq_length = args.max_soft_tokens
         if hasattr(proc_for_trainer, "image_seq_length"):
             proc_for_trainer.image_seq_length = args.max_soft_tokens
+
+        class _CompatVisionProcessor(type(proc_for_trainer)):
+            """Fixes two upstream TRL + Gemma4Processor mixed-batch edge cases:
+            1. Converts ``[None, [PIL.Image]]`` -> ``[[], [PIL.Image]]`` in ``__call__``.
+            2. Unpads ``apply_chat_template(..., tokenize=True, return_dict=True)`` when ``padding`` wasn't requested."""
+
+            def __call__(self, *c_args, **c_kwargs):
+                imgs = c_kwargs.get("images")
+                if isinstance(imgs, list) and any(x is None for x in imgs):
+                    c_kwargs = {**c_kwargs, "images": [[] if x is None else x for x in imgs]}
+                return super().__call__(*c_args, **c_kwargs)
+
+            def apply_chat_template(self, *c_args, **c_kwargs):
+                was_padded = bool(c_kwargs.get("padding", False))
+                out = super().apply_chat_template(*c_args, **c_kwargs)
+                if (c_kwargs.get("tokenize") and c_kwargs.get("return_dict")
+                        and not was_padded and "attention_mask" in out):
+                    masks = out["attention_mask"]
+                    if isinstance(masks, torch.Tensor):
+                        masks = masks.tolist()
+                    if isinstance(masks, list) and masks and isinstance(masks[0], list):
+                        for k in ("input_ids", "mm_token_type_ids", "token_type_ids"):
+                            if k in out:
+                                vals = out[k].tolist() if isinstance(out[k], torch.Tensor) else out[k]
+                                out[k] = [[v for v, m in zip(seq, mseq, strict=True) if m]
+                                          for seq, mseq in zip(vals, masks, strict=True)]
+                        out["attention_mask"] = [[1] * sum(mseq) for mseq in masks]
+                return out
+
+        proc_for_trainer.__class__ = _CompatVisionProcessor
         tok = getattr(proc_for_trainer, "tokenizer", tok)
 
     thinking_on = not args.no_think
@@ -543,6 +577,19 @@ def main() -> None:
         args=config,
         peft_config=peft_cfg,
     )
+    if use_vision:
+        def _drop_empty_pixels(_mod, f_args, f_kwargs):
+            pv = f_kwargs.get("pixel_values")
+            if isinstance(pv, torch.Tensor) and pv.shape[0] == 0:
+                return f_args, {**f_kwargs, "pixel_values": None, "image_position_ids": None}
+            return None
+
+        for root_m in (trainer.model, getattr(trainer, "ref_model", None)):
+            if root_m is None:
+                continue
+            for sub_m in root_m.modules():
+                if sub_m.__class__.__name__ in ("Gemma4ForConditionalGeneration", "Gemma4Model"):
+                    sub_m.register_forward_pre_hook(_drop_empty_pixels, with_kwargs=True)
     trainer.train()
     if args.adapter_only:
         trainer.model.save_pretrained("rl_adapter")
