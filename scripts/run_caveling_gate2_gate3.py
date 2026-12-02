@@ -350,141 +350,25 @@ python3 /tmp/repo/code/scripts/eval_model.py \\
         state["base_ev22_job"] = j_bev22
         save()
 
-    st_only_sft = wait_jobs({"sft": state["sft_job"]})
-    if st_only_sft["sft"] != "COMPLETED":
-        raise RuntimeError(f"Gate 2 SFT failed: {st_only_sft}")
-
-    if not state.get("sft_eval_suite"):
-        state["sft_eval_suite"] = launch_eval_suite(
-            prefix="v16_caveling_sft",
-            model=args.model,
-            adapter=f"{args.sft_out_repo}/adapter",
-            rl_ds=args.rl_ds_repo,
-            ev3_repo=args.ev3_repo,
-            ev2_repo=args.ev2_repo,
-            temperature=args.eval_temp,
-        )
-        save()
-        print("Launched SFT eval suite in parallel with base_heldout / base_ev22!", flush=True)
-
-    ste = state["sft_eval_suite"]
-    st_se = wait_jobs({
-        "base_heldout": state["base_heldout_job"],
-        "base_ev22": state["base_ev22_job"],
-        "sft_held": ste["heldout_job"],
-        "sft_ev3": ste["ev3_job"],
-        "sft_ev22": ste["ev22_job"],
-    })
-    if any(v != "COMPLETED" for v in st_se.values()):
-        raise RuntimeError(f"Gate 2 eval/baseline suite failed: {st_se}")
-
-    if not state.get("sft_graded"):
-        p_bh = ROOT / "data/traces/v16_caveling_base_heldout_k4.jsonl"
-        shutil.copyfile(
-            hf_hub_download("mszarski/design-edit-traces", "v16_caveling_base_heldout_k4.jsonl",
-                            repo_type="dataset", token=load_hf_token()),
-            p_bh,
-        )
-        p_bev22 = ROOT / "data/evals/ev22_caveling_base_visdiff.json"
-        shutil.copyfile(
-            hf_hub_download(args.ev3_repo, f"{args.model.replace('/', '__')}/ev22_caveling_base_visdiff/eval_test.json",
-                            repo_type="dataset", token=load_hf_token()),
-            p_bev22,
-        )
-        p_sh, p_sev3, p_sev22 = download_eval_suite(ste, args.model, args.ev3_repo)
-        h_out = subprocess.run(
-            [sys.executable, "scripts/score_heldout.py", "--dataset", args.rl_ds_repo,
-             "--traces", str(p_bh), str(p_sh)],
-            cwd=str(ROOT), capture_output=True, text=True, env=env_with_token(), check=True,
-        ).stdout.strip()
-        g_ev3 = grade_dev(
-            args.ev3_repo, p_sev3, "v16_caveling_sft",
-            ROOT / "data/evals/caveling_visdiff.json", "caveling_visdiff",
-        )
-        g_ev22 = grade_dev(
-            str(ROOT / "data/evals/eval_v22.jsonl"), p_sev22, "v16_caveling_sft",
-            p_bev22, "caveling_base_visdiff",
-        )
-        state["sft_heldout_txt"] = h_out
-        state["sft_ev3_dev"] = g_ev3
-        state["sft_ev22_dev"] = g_ev22
-        state["sft_graded"] = True
-        save()
-        print("SFT Heldout:\n", h_out, "\nSFT ev3 dev:\n", g_ev3["text"], "\nSFT ev22 dev:\n", g_ev22["text"], flush=True)
-
-    # 4. Gate 3: 20-step Multimodal Zero-Judge GRPO from better dev checkpoint
-    sft_pg = float(state["sft_ev3_dev"]["summary"].get("pass_geo", 0.0))
-    use_sft_init = sft_pg >= 0.830
-    state["grpo_use_sft_init"] = use_sft_init
-    sft_flag = f"--sft-adapter {args.sft_out_repo}/adapter" if use_sft_init else ""
-    if not state.get("grpo_job"):
-        j_grpo = launch_docker_job(
-            name="caveling-v16-grpo-vis",
-            flavor="rtx-pro-6000x2",
-            timeout="5h",
-            inner_bash=f"""set -euo pipefail
-uv pip install --system -q -U "trl>=1.17.1" "peft>=0.20" "datasets>=3.0" "accelerate>=1.0" trackio bitsandbytes "kernels>=0.19.1,<0.20" playwright
-python3 -c 'from huggingface_hub import snapshot_download; snapshot_download("{args.rl_vis_ds_repo}", repo_type="dataset", allow_patterns=["code/**"], local_dir="/tmp/repo")'
-python3 /tmp/repo/code/scripts/train_grpo.py \\
-  --dataset {args.rl_vis_ds_repo} \\
-  --model {args.model} {sft_flag} \\
-  --output {args.grpo_out_repo} \\
-  --vllm-server --vision --reward checks --geometry \\
-  --uncovered-penalty 0.10 --keep-out-penalty 0.25 \\
-  --lr 2e-5 --beta 0.01 --lora-r 32 \\
-  --num-generations 8 --batch-size 1 --grad-accum 32 \\
-  --max-completion-length 5120 --max-model-len 14336 \\
-  --max-steps 20 --save-steps 10 --logging-steps 2 \\
-  --adapter-only --report-to none
-""",
-        )
-        state["grpo_job"] = j_grpo
-        save()
-        print(f"Launched Gate 3 Multimodal GRPO (use_sft_init={use_sft_init}): {j_grpo}", flush=True)
-
     api = HfApi(token=load_hf_token())
-    ckpt_repo = f"{args.grpo_out_repo}-ckpt"
     state.setdefault("grpo_ck_evals", {})
-    while True:
-        st_g = inspect_stage(state["grpo_job"])
-        print("GRPO stage:", st_g, flush=True)
-        try:
-            files = set(api.list_repo_files(ckpt_repo))
-        except Exception:  # noqa: BLE001
-            files = set()
-        if "checkpoint-10/adapter_model.safetensors" in files and "ck10" not in state["grpo_ck_evals"]:
-            ad10 = ((f"{args.sft_out_repo}/adapter," if use_sft_init else "")
-                    + f"{ckpt_repo}/checkpoint-10")
-            state["grpo_ck_evals"]["ck10"] = launch_eval_suite(
-                prefix="v16_caveling_ck10", model=args.model, adapter=ad10,
-                rl_ds=args.rl_ds_repo, ev3_repo=args.ev3_repo, ev2_repo=args.ev2_repo,
-                temperature=args.eval_temp,
-            )
-            save()
-            print("Launched ck10 evals!", flush=True)
-        if st_g in ("COMPLETED", "ERROR", "CANCELED"):
-            break
-        time.sleep(30)
-
-    if st_g == "COMPLETED" and "ck20" not in state["grpo_ck_evals"]:
-        ad20 = ((f"{args.sft_out_repo}/adapter," if use_sft_init else "")
-                + f"{args.grpo_out_repo}/adapter")
-        state["grpo_ck_evals"]["ck20"] = launch_eval_suite(
-            prefix="v16_caveling_ck20", model=args.model, adapter=ad20,
-            rl_ds=args.rl_ds_repo, ev3_repo=args.ev3_repo, ev2_repo=args.ev2_repo,
-            temperature=args.eval_temp,
-        )
-        save()
-        print("Launched ck20 evals!", flush=True)
-
     state.setdefault("grpo_ck_grades", {})
-    for ck_name, suite in state["grpo_ck_evals"].items():
+
+    def _grade_suite_if_ready(ck_name: str, suite: dict) -> bool:
         if ck_name in state["grpo_ck_grades"]:
-            continue
-        st_ck = wait_jobs({"held": suite["heldout_job"], "ev3": suite["ev3_job"], "ev22": suite["ev22_job"]})
+            return True
+        st_ck = {
+            "held": inspect_stage(suite["heldout_job"]),
+            "ev3": inspect_stage(suite["ev3_job"]),
+            "ev22": inspect_stage(suite["ev22_job"]),
+        }
+        if any(v not in ("COMPLETED", "ERROR", "CANCELED") for v in st_ck.values()):
+            return False
         if any(v != "COMPLETED" for v in st_ck.values()):
             print(f"Warning: {ck_name} eval failed: {st_ck}", flush=True)
-            continue
+            state["grpo_ck_grades"][ck_name] = {"error": st_ck}
+            save()
+            return True
         p_h, p_3, p_2 = download_eval_suite(suite, args.model, args.ev3_repo)
         h_txt = subprocess.run(
             [sys.executable, "scripts/score_heldout.py", "--dataset", args.rl_ds_repo,
@@ -499,6 +383,152 @@ python3 /tmp/repo/code/scripts/train_grpo.py \\
         state["grpo_ck_grades"][ck_name] = {"heldout": h_txt, "ev3_dev": g3, "ev22_dev": g2}
         save()
         print(f"=== {ck_name} ===\n{h_txt}\n{g3['text']}\n{g2['text']}", flush=True)
+        return True
+
+    # Unified concurrent polling across SFT, Direct-from-Base GRPO, and (if SFT >= 0.830) SFT->GRPO
+    while True:
+        st_sft = inspect_stage(state["sft_job"])
+        st_bh = inspect_stage(state["base_heldout_job"])
+        st_b2 = inspect_stage(state["base_ev22_job"])
+        st_dir = inspect_stage(state["grpo_direct_job"]) if state.get("grpo_direct_job") else "NONE"
+        st_sgrpo = inspect_stage(state["grpo_job"]) if state.get("grpo_job") else "NONE"
+        print(f"Poll: sft={st_sft} grpo_direct={st_dir} sft_grpo={st_sgrpo}", flush=True)
+
+        # Launch SFT eval suite immediately upon SFT completion
+        if st_sft == "COMPLETED" and not state.get("sft_eval_suite"):
+            state["sft_eval_suite"] = launch_eval_suite(
+                prefix="v16_caveling_sft",
+                model=args.model,
+                adapter=f"{args.sft_out_repo}/adapter",
+                rl_ds=args.rl_ds_repo,
+                ev3_repo=args.ev3_repo,
+                ev2_repo=args.ev2_repo,
+                temperature=args.eval_temp,
+            )
+            save()
+            print("Launched SFT eval suite!", flush=True)
+
+        # Grade SFT eval suite once ready, and optionally kick off SFT->GRPO if SFT >= 0.830 on dev
+        if state.get("sft_eval_suite") and not state.get("sft_graded") and st_bh == "COMPLETED" and st_b2 == "COMPLETED":
+            ste = state["sft_eval_suite"]
+            st_se = {k: inspect_stage(ste[f"{k}_job"]) for k in ("heldout", "ev3", "ev22")}
+            if all(v == "COMPLETED" for v in st_se.values()):
+                p_bh = ROOT / "data/traces/v16_caveling_base_heldout_k4.jsonl"
+                if not p_bh.exists():
+                    shutil.copyfile(
+                        hf_hub_download("mszarski/design-edit-traces", "v16_caveling_base_heldout_k4.jsonl",
+                                        repo_type="dataset", token=load_hf_token()),
+                        p_bh,
+                    )
+                p_bev22 = ROOT / "data/evals/ev22_caveling_base_visdiff.json"
+                if not p_bev22.exists():
+                    shutil.copyfile(
+                        hf_hub_download(args.ev3_repo, f"{args.model.replace('/', '__')}/ev22_caveling_base_visdiff/eval_test.json",
+                                        repo_type="dataset", token=load_hf_token()),
+                        p_bev22,
+                    )
+                p_sh, p_sev3, p_sev22 = download_eval_suite(ste, args.model, args.ev3_repo)
+                h_out = subprocess.run(
+                    [sys.executable, "scripts/score_heldout.py", "--dataset", args.rl_ds_repo,
+                     "--traces", str(p_bh), str(p_sh)],
+                    cwd=str(ROOT), capture_output=True, text=True, env=env_with_token(), check=True,
+                ).stdout.strip()
+                g_ev3 = grade_dev(args.ev3_repo, p_sev3, "v16_caveling_sft",
+                                  ROOT / "data/evals/caveling_visdiff.json", "caveling_visdiff")
+                g_ev22 = grade_dev(str(ROOT / "data/evals/eval_v22.jsonl"), p_sev22, "v16_caveling_sft",
+                                   p_bev22, "caveling_base_visdiff")
+                state["sft_heldout_txt"] = h_out
+                state["sft_ev3_dev"] = g_ev3
+                state["sft_ev22_dev"] = g_ev22
+                state["sft_graded"] = True
+                sft_pg = float(g_ev3["summary"].get("pass_geo", 0.0))
+                state["grpo_use_sft_init"] = sft_pg >= 0.830
+                save()
+                print("SFT Heldout:\n", h_out, "\nSFT ev3 dev:\n", g_ev3["text"], "\nSFT ev22 dev:\n", g_ev22["text"], flush=True)
+                if state["grpo_use_sft_init"] and not state.get("grpo_job"):
+                    j_grpo = launch_docker_job(
+                        name="caveling-v16-grpo-sft-vis",
+                        flavor="rtx-pro-6000x2",
+                        timeout="5h",
+                        inner_bash=f"""set -euo pipefail
+uv pip install --system -q -U "trl>=1.17.1" "peft>=0.20" "datasets>=3.0" "accelerate>=1.0" trackio bitsandbytes "kernels>=0.19.1,<0.20" playwright
+python3 -c 'from huggingface_hub import snapshot_download; snapshot_download("{args.rl_vis_ds_repo}", repo_type="dataset", allow_patterns=["code/**"], local_dir="/tmp/repo")'
+python3 /tmp/repo/code/scripts/train_grpo.py \\
+  --dataset {args.rl_vis_ds_repo} \\
+  --model {args.model} --sft-adapter {args.sft_out_repo}/adapter \\
+  --output {args.grpo_out_repo} \\
+  --vllm-server --vision --reward checks --geometry \\
+  --uncovered-penalty 0.10 --keep-out-penalty 0.25 \\
+  --lr 2e-5 --beta 0.01 --lora-r 32 \\
+  --num-generations 8 --batch-size 1 --grad-accum 32 \\
+  --max-completion-length 5120 --max-model-len 14336 \\
+  --max-steps 20 --save-steps 10 --logging-steps 2 \\
+  --adapter-only --report-to none
+""",
+                    )
+                    state["grpo_job"] = j_grpo
+                    save()
+                    print(f"Launched SFT->GRPO Multimodal: {j_grpo}", flush=True)
+
+        # Check Direct-from-Base GRPO checkpoints (direct_ck10, direct_ck20)
+        if state.get("grpo_direct_job"):
+            dir_out = state["grpo_direct_out_repo"]
+            dir_ckpt = f"{dir_out}-ckpt"
+            try:
+                dfiles = set(api.list_repo_files(dir_ckpt))
+            except Exception:  # noqa: BLE001
+                dfiles = set()
+            if "checkpoint-10/adapter_model.safetensors" in dfiles and "direct_ck10" not in state["grpo_ck_evals"]:
+                state["grpo_ck_evals"]["direct_ck10"] = launch_eval_suite(
+                    prefix="v16_caveling_direct_ck10", model=args.model, adapter=f"{dir_ckpt}/checkpoint-10",
+                    rl_ds=args.rl_ds_repo, ev3_repo=args.ev3_repo, ev2_repo=args.ev2_repo,
+                    temperature=args.eval_temp,
+                )
+                save()
+                print("Launched direct_ck10 evals!", flush=True)
+            if st_dir == "COMPLETED" and "direct_ck20" not in state["grpo_ck_evals"]:
+                state["grpo_ck_evals"]["direct_ck20"] = launch_eval_suite(
+                    prefix="v16_caveling_direct_ck20", model=args.model, adapter=f"{dir_out}/adapter",
+                    rl_ds=args.rl_ds_repo, ev3_repo=args.ev3_repo, ev2_repo=args.ev2_repo,
+                    temperature=args.eval_temp,
+                )
+                save()
+                print("Launched direct_ck20 evals!", flush=True)
+
+        # Check SFT->GRPO checkpoints (sft_ck10, sft_ck20) if launched
+        if state.get("grpo_job"):
+            s_ckpt = f"{args.grpo_out_repo}-ckpt"
+            try:
+                sfiles = set(api.list_repo_files(s_ckpt))
+            except Exception:  # noqa: BLE001
+                sfiles = set()
+            if "checkpoint-10/adapter_model.safetensors" in sfiles and "sft_ck10" not in state["grpo_ck_evals"]:
+                state["grpo_ck_evals"]["sft_ck10"] = launch_eval_suite(
+                    prefix="v16_caveling_sft_ck10", model=args.model,
+                    adapter=f"{args.sft_out_repo}/adapter,{s_ckpt}/checkpoint-10",
+                    rl_ds=args.rl_ds_repo, ev3_repo=args.ev3_repo, ev2_repo=args.ev2_repo,
+                    temperature=args.eval_temp,
+                )
+                save()
+                print("Launched sft_ck10 evals!", flush=True)
+            if st_sgrpo == "COMPLETED" and "sft_ck20" not in state["grpo_ck_evals"]:
+                state["grpo_ck_evals"]["sft_ck20"] = launch_eval_suite(
+                    prefix="v16_caveling_sft_ck20", model=args.model,
+                    adapter=f"{args.sft_out_repo}/adapter,{args.grpo_out_repo}/adapter",
+                    rl_ds=args.rl_ds_repo, ev3_repo=args.ev3_repo, ev2_repo=args.ev2_repo,
+                    temperature=args.eval_temp,
+                )
+                save()
+                print("Launched sft_ck20 evals!", flush=True)
+
+        all_ck_done = all(_grade_suite_if_ready(k, v) for k, v in state["grpo_ck_evals"].items())
+        sft_done = state.get("sft_graded", False) or st_sft in ("ERROR", "CANCELED")
+        dir_done = (not state.get("grpo_direct_job")) or st_dir in ("COMPLETED", "ERROR", "CANCELED")
+        sgrpo_done = (not state.get("grpo_job")) or st_sgrpo in ("COMPLETED", "ERROR", "CANCELED")
+        if sft_done and dir_done and sgrpo_done and all_ck_done:
+            print("All Gate 2 & Gate 3 training + dev evals completed!", flush=True)
+            break
+        time.sleep(30)
 
 
 if __name__ == "__main__":
