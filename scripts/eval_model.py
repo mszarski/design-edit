@@ -57,8 +57,9 @@ def review_content(prompt: list, output: str):
     attaches an annotated side-by-side BEFORE | AFTER #id diff screenshot (ordered image-before-text for Gemma 4 Vision)."""
     from design_edit.revise import _design_of, review_message
 
+    use_img = getattr(ARGS, "review_image", False) or getattr(ARGS, "review_image_structural", False)
     use_geo = getattr(ARGS, "review_geometry", False) or (
-        getattr(ARGS, "review_image", False) and not getattr(ARGS, "no_review_geometry", False)
+        use_img and not getattr(ARGS, "no_review_geometry", False)
     )
     rend = _renderer() if use_geo else None
     text = review_message(prompt, output, renderer=rend)
@@ -66,12 +67,12 @@ def review_content(prompt: list, output: str):
         text += ("\n\nImportant: do not fix or polish anything else you notice on the screen — pre-existing "
                  "details or off-system values that the request did not ask about must stay untouched; remove "
                  "any unrequested changes from your patch.")
-    if not ARGS.review_image:
+    if not use_img:
         return text
     import base64
 
     from design_edit.goal_reward import focus_node
-    from design_edit.schema import apply_patch, parse, strip_fences
+    from design_edit.schema import apply_patch, parse, parse_patch, strip_fences
 
     global _RENDERER
     if _RENDERER is None:
@@ -79,11 +80,17 @@ def review_content(prompt: list, output: str):
 
         _RENDERER = Renderer().__enter__()
     design = _design_of(prompt)
+    clean_patch = strip_fences(output).strip()
     try:
         before = parse(design)
-        after = apply_patch(before, strip_fences(output).strip())
+        after = apply_patch(before, clean_patch)
+        ops = parse_patch(clean_patch)
     except Exception:  # noqa: BLE001  the text already explains the failure
         return text
+    if getattr(ARGS, "review_image_structural", False):
+        has_struct = any(op.get("op") in ("insert", "move", "delete", "duplicate") for op in ops)
+        if not has_struct and len(_RENDERER.new_issues(before, after)) == 0:
+            return text
     if getattr(ARGS, "raw_review_image", False):
         imgs = [_RENDERER.screenshot(after)]
     else:
@@ -191,6 +198,10 @@ def main() -> None:
     ap.add_argument("--review-image", action="store_true",
                     help="review rounds attach a side-by-side BEFORE | AFTER #id visual diff (plus 2x close-up and "
                          "--review-geometry pixel diagnostics) ordered image-before-text for Gemma 4 Vision")
+    ap.add_argument("--review-image-structural", action="store_true",
+                    help="selective visual review: attach the BEFORE | AFTER #id diff ONLY when Turn 1 executes "
+                         "structural ops (insert/move/delete/duplicate) or triggers a 4px Playwright layout issue, "
+                         "using text + --review-geometry on pure property-set patches")
     ap.add_argument("--raw-review-image", action="store_true",
                     help="with --review-image: send an unannotated AFTER screenshot instead of the BEFORE | AFTER #id diff")
     ap.add_argument("--review-geometry", action="store_true",
@@ -210,7 +221,7 @@ def main() -> None:
     args = ap.parse_args()
     global ARGS
     ARGS = args
-    use_mm = args.review_image or args.first_image or args.completeness_check
+    use_mm = args.review_image or args.review_image_structural or args.first_image or args.completeness_check
     if args.review_geometry or use_mm:
         import subprocess
 
