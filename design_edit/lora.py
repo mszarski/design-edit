@@ -273,14 +273,14 @@ def merge_inkling_native_safetensors(base: str, specs: list[str], out_dir: str =
 def merge_adapter(base: str, adapter: str, out_dir: str = "/tmp/merged_model") -> str:
     """`adapter` is <repo>/<subfolder> (e.g. user/run/adapter), or several separated by commas, merged in that order
     (an RL adapter trained on top of an SFT adapter). Returns the directory of the merged checkpoint."""
+    specs = [s.strip() for s in adapter.split(",") if s.strip()]
+    if is_inkling(base):
+        return merge_inkling_native_safetensors(base, specs, out_dir=out_dir)
+
     import torch
     from huggingface_hub import snapshot_download
     from peft import PeftModel
     from trl.trainer.utils import create_model_from_path
-
-    specs = [s.strip() for s in adapter.split(",") if s.strip()]
-    if is_inkling(base):
-        return merge_inkling_native_safetensors(base, specs, out_dir=out_dir)
     # Merge in fp32 when stacking multiple adapters so intermediate bf16 mantissa rounding doesn't accumulate.
     load_dtype = torch.float32 if len(specs) > 1 else torch.bfloat16
     merged = create_model_from_path(base, dtype=load_dtype, device_map="cpu")  # "auto" would spread it over the GPUs
