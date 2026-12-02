@@ -47,6 +47,8 @@ def main() -> None:
                     help="which correct trace to keep. 'shortest' (used through v13) trains the model to think less")
     ap.add_argument("--review", action="store_true",
                     help="traces from sample_traces.py --review: build balanced two-turn rows (see review_rows)")
+    ap.add_argument("--review-geometry", action="store_true",
+                    help="--review: include Playwright layout diagnostics in review_message (matching sample_traces.py --review-geometry)")
     ap.add_argument("--max-confirm-ratio", type=float, default=0.25,
                     help="--review: max ratio of rubber-stamp 'confirmed' review rows to 'fixed' review rows")
     ap.add_argument("--judge", default="google/gemma-4-31B-it",
@@ -72,7 +74,8 @@ def main() -> None:
             _, patch = split_reasoning(s["text"], require_closed_think=True)
             ok = bool(patch.strip()) and s["exact"]
             if not ok and patch.strip() and r.get("checks"):
-                ok = grade_checks(r["before"], patch, r["checks"], r["allowed"], r.get("design_system"))["pass"]
+                ch_clean = strip_redundant_judge_checks(r["checks"], r.get("item_id", ""))
+                ok = grade_checks(r["before"], patch, ch_clean, r["allowed"], r.get("design_system"))["pass"]
             if ok:
                 n_correct += 1
                 if args.reject_hint_leak and LEAK.search(s["text"]):
@@ -123,54 +126,64 @@ def review_rows(args) -> None:
             return bool(v) and all(v)
         return True
 
+    rend = None
+    if getattr(args, "review_geometry", False):
+        from design_edit.geometry import Renderer
+
+        rend = Renderer().__enter__()
+
     first_rows, fixed_review_rows, confirm_review_rows = [], [], []
     stats = {"prompts": 0, "solved": 0, "fixed": 0, "confirmed": 0, "first_ok": 0, "episodes": 0}
-    for line in open(args.traces):
-        t = json.loads(line)
-        r = rows[t["index"]]
-        assert r["instruction"] == t["instruction"], "traces and dataset rows are out of order"
-        stats["prompts"] += 1
-        good_fixed, good_confirm = [], []
-        for s in t["samples"]:
-            stats["episodes"] += 1
-            first_ok = s["finished"] and _has_closed_thought(s["text"]) and correct(r, s["text"])
-            stats["first_ok"] += first_ok
-            rv = (s.get("review_text") or "").strip()
-            # Never substitute Turn-1 s["text"] when review_text is empty: Turn-2 must have its own closed reasoning+patch.
-            if not s.get("review_finished") or not rv or not _has_closed_thought(rv) or not correct(r, rv):
+    try:
+        for line in open(args.traces):
+            t = json.loads(line)
+            r = rows[t["index"]]
+            assert r["instruction"] == t["instruction"], "traces and dataset rows are out of order"
+            stats["prompts"] += 1
+            good_fixed, good_confirm = [], []
+            for s in t["samples"]:
+                stats["episodes"] += 1
+                first_ok = s["finished"] and _has_closed_thought(s["text"]) and correct(r, s["text"])
+                stats["first_ok"] += first_ok
+                rv = (s.get("review_text") or "").strip()
+                # Never substitute Turn-1 s["text"] when review_text is empty: Turn-2 must have its own closed reasoning+patch.
+                if not s.get("review_finished") or not rv or not _has_closed_thought(rv) or not correct(r, rv):
+                    continue
+                if s["tokens"] + s.get("review_tokens", 0) > 2 * args.max_tokens:
+                    continue
+                ep = {**s, "first_ok": first_ok, "total": s["tokens"] + s.get("review_tokens", 0)}
+                (good_confirm if first_ok else good_fixed).append(ep)
+            # Prefer a genuine repair episode when one exists so the dataset captures error recovery; otherwise keep confirm.
+            pool = good_fixed or good_confirm
+            if not pool:
                 continue
-            if s["tokens"] + s.get("review_tokens", 0) > 2 * args.max_tokens:
-                continue
-            ep = {**s, "first_ok": first_ok, "total": s["tokens"] + s.get("review_tokens", 0)}
-            (good_confirm if first_ok else good_fixed).append(ep)
-        # Prefer a genuine repair episode when one exists so the dataset captures error recovery; otherwise keep confirm.
-        pool = good_fixed or good_confirm
-        if not pool:
-            continue
-        stats["solved"] += 1
-        pool.sort(key=lambda s: s["total"])
-        best = {"shortest": pool[0], "longest": pool[-1], "median": pool[(len(pool) - 1) // 2]}[args.select]
-        keep = {k: r.get(k, "") for k in KEEP}
-        prompt = r["prompt"]
-        conv = prompt + [{"role": "assistant", "content": strip_fences(best["text"])},
-                         {"role": "user", "content": review_message(prompt, best["text"])}]
-        rev_row = {**keep, "prompt": conv, "turn": "review",
-                   "episode": "confirmed" if best["first_ok"] else "fixed",
-                   "completion": [{"role": "assistant", "content": best["review_text"].strip()}]}
-        if best["first_ok"]:
-            stats["confirmed"] += 1
-            confirm_review_rows.append(rev_row)
-            first_rows.append({**keep, "prompt": prompt, "turn": "first", "episode": "confirmed",
-                               "completion": [{"role": "assistant", "content": best["text"].strip()}]})
-        else:
-            stats["fixed"] += 1
-            fixed_review_rows.append(rev_row)
-            # Also retain a Turn-1 correct trace if another sample on the same prompt succeeded on Turn 1.
-            if good_confirm:
-                good_confirm.sort(key=lambda s: s["tokens"])
-                c_best = good_confirm[(len(good_confirm) - 1) // 2]
+            stats["solved"] += 1
+            pool.sort(key=lambda s: s["total"])
+            best = {"shortest": pool[0], "longest": pool[-1], "median": pool[(len(pool) - 1) // 2]}[args.select]
+            keep = {k: r.get(k, "") for k in KEEP}
+            prompt = r["prompt"]
+            conv = prompt + [{"role": "assistant", "content": strip_fences(best["text"])},
+                             {"role": "user", "content": review_message(prompt, best["text"], renderer=rend)}]
+            rev_row = {**keep, "prompt": conv, "turn": "review",
+                       "episode": "confirmed" if best["first_ok"] else "fixed",
+                       "completion": [{"role": "assistant", "content": best["review_text"].strip()}]}
+            if best["first_ok"]:
+                stats["confirmed"] += 1
+                confirm_review_rows.append(rev_row)
                 first_rows.append({**keep, "prompt": prompt, "turn": "first", "episode": "confirmed",
-                                   "completion": [{"role": "assistant", "content": c_best["text"].strip()}]})
+                                   "completion": [{"role": "assistant", "content": best["text"].strip()}]})
+            else:
+                stats["fixed"] += 1
+                fixed_review_rows.append(rev_row)
+                # Also retain a Turn-1 correct trace if another sample on the same prompt succeeded on Turn 1.
+                if good_confirm:
+                    good_confirm.sort(key=lambda s: s["tokens"])
+                    c_best = good_confirm[(len(good_confirm) - 1) // 2]
+                    first_rows.append({**keep, "prompt": prompt, "turn": "first", "episode": "confirmed",
+                                       "completion": [{"role": "assistant", "content": c_best["text"].strip()}]})
+    finally:
+        if rend is not None:
+            rend.__exit__(None, None, None)
 
     rng = random.Random(0)
     rng.shuffle(confirm_review_rows)
