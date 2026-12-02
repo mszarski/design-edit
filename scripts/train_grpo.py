@@ -597,6 +597,9 @@ def main() -> None:
 
     optim_name = args.optim or ("adamw_bnb_8bit" if importlib.util.find_spec("bitsandbytes") else "adamw_torch")
     if is_inkling(base_model):
+        from design_edit.lora import patch_inkling_chunked_attention
+
+        patch_inkling_chunked_attention()
         tkw = {"reasoning_effort": "none" if args.no_think else "xhigh"}
     else:
         tkw = {"enable_thinking": thinking_on}

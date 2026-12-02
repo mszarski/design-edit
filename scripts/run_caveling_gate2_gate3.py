@@ -295,7 +295,9 @@ def main() -> None:
         print("Built & pushed SFT + RL + RL-Vision datasets!", flush=True)
 
     # 3. Launch Base Heldout + Base ev22 + Gate 2 SFT in parallel
-    if not state.get("sft_job"):
+    if not state.get("sft_job") or inspect_stage(state["sft_job"]) in ("ERROR", "CANCELED"):
+        for repo_to_sync in (args.sft_ds_repo, args.rl_ds_repo, args.rl_vis_ds_repo, args.ev3_repo):
+            sync_code_to_dataset(repo_to_sync)
         j_sft = launch_docker_job(
             name="caveling-v16-sft",
             flavor="rtx-pro-6000",
@@ -348,13 +350,9 @@ python3 /tmp/repo/code/scripts/eval_model.py \\
         state["base_ev22_job"] = j_bev22
         save()
 
-    st_sft = wait_jobs({
-        "sft": state["sft_job"],
-        "base_heldout": state["base_heldout_job"],
-        "base_ev22": state["base_ev22_job"],
-    })
-    if st_sft["sft"] != "COMPLETED":
-        raise RuntimeError(f"Gate 2 SFT failed: {st_sft}")
+    st_only_sft = wait_jobs({"sft": state["sft_job"]})
+    if st_only_sft["sft"] != "COMPLETED":
+        raise RuntimeError(f"Gate 2 SFT failed: {st_only_sft}")
 
     if not state.get("sft_eval_suite"):
         state["sft_eval_suite"] = launch_eval_suite(
@@ -367,11 +365,18 @@ python3 /tmp/repo/code/scripts/eval_model.py \\
             temperature=args.eval_temp,
         )
         save()
+        print("Launched SFT eval suite in parallel with base_heldout / base_ev22!", flush=True)
 
     ste = state["sft_eval_suite"]
-    st_se = wait_jobs({"held": ste["heldout_job"], "ev3": ste["ev3_job"], "ev22": ste["ev22_job"]})
+    st_se = wait_jobs({
+        "base_heldout": state["base_heldout_job"],
+        "base_ev22": state["base_ev22_job"],
+        "sft_held": ste["heldout_job"],
+        "sft_ev3": ste["ev3_job"],
+        "sft_ev22": ste["ev22_job"],
+    })
     if any(v != "COMPLETED" for v in st_se.values()):
-        raise RuntimeError(f"SFT eval suite failed: {st_se}")
+        raise RuntimeError(f"Gate 2 eval/baseline suite failed: {st_se}")
 
     if not state.get("sft_graded"):
         p_bh = ROOT / "data/traces/v16_caveling_base_heldout_k4.jsonl"

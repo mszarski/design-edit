@@ -274,6 +274,11 @@ def main() -> None:
 
     optim_name = args.optim or ("adamw_bnb_8bit" if importlib.util.find_spec("bitsandbytes") else "adamw_torch")
 
+    if is_inkling(args.model):
+        from design_edit.lora import patch_inkling_chunked_attention
+
+        patch_inkling_chunked_attention()
+
     config = SFTConfig(
         seed=42 + args.seed,
         data_seed=42 + args.seed,
@@ -281,6 +286,7 @@ def main() -> None:
         num_train_epochs=args.epochs,
         max_steps=args.max_steps,
         per_device_train_batch_size=args.batch_size,
+        per_device_eval_batch_size=args.batch_size,
         gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.lr,
         weight_decay=args.weight_decay,

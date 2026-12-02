@@ -911,4 +911,77 @@ def test_inkling2_token_id_split_and_lora_mapping():
         assert not pat.match(forbidden), forbidden
 
 
+def test_patch_inkling_chunked_attention_equivalence(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import sys
+    import types
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from design_edit.lora import patch_inkling_chunked_attention
+
+    def repeat_kv(x, n_rep):
+        return x if n_rep == 1 else x[:, :, None, :, :].expand(x.shape[0], x.shape[1], n_rep, x.shape[2], x.shape[3]).reshape(x.shape[0], x.shape[1] * n_rep, x.shape[2], x.shape[3])
+
+    def orig_eager(module, query, key, value, attention_mask, scaling, dropout=0.0, position_bias=None, sinks=None, **kw):
+        ks = repeat_kv(key, module.num_key_value_groups)
+        vs = repeat_kv(value, module.num_key_value_groups)
+        aw = torch.matmul(query, ks.transpose(2, 3)) * scaling + position_bias + attention_mask
+        comb = torch.cat([aw, sinks], dim=-1).float()
+        probs = F.softmax(comb, dim=-1)[..., :-1].to(query.dtype)
+        return torch.matmul(probs, vs).transpose(1, 2).contiguous(), probs
+
+    class DummyBias(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_heads = 4
+            self.rel_extent = 8
+            self.linear = nn.Linear(16, 4 * 4, bias=False)
+            self.norm = lambda x, _pos: x
+            self.proj = nn.Parameter(torch.randn(4, 8))
+
+        def forward(self, hidden_states, relative_distance, position_ids):
+            rs = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
+            rl = (rs @ self.proj).transpose(1, 2)
+            gi = relative_distance.clamp(0, self.rel_extent - 1).expand(*rl.shape[:2], -1, -1)
+            return rl.gather(-1, gi).masked_fill((relative_distance < 0) | (relative_distance >= self.rel_extent), 0.0)
+
+    fake_mod = types.ModuleType("transformers.models.inkling2_loop.modeling_inkling2_loop")
+    fake_mod.repeat_kv = repeat_kv
+    fake_mod.eager_attention_forward = orig_eager
+    fake_mod.Inkling2LoopRelativePositionBias = DummyBias
+    for pkg in ("transformers", "transformers.models", "transformers.models.inkling2_loop"):
+        monkeypatch.setitem(sys.modules, pkg, types.ModuleType(pkg))
+    monkeypatch.setitem(sys.modules, "transformers.models.inkling2_loop.modeling_inkling2_loop", fake_mod)
+
+    torch.manual_seed(0)
+    bias_mod = DummyBias()
+    attn_mod = types.SimpleNamespace(num_key_value_groups=2, training=False)
+    hs0 = torch.randn(2, 19, 16, requires_grad=True)
+    q0 = torch.randn(2, 4, 19, 8, requires_grad=True)
+    k0 = torch.randn(2, 2, 19, 8, requires_grad=True)
+    v0 = torch.randn(2, 2, 19, 8, requires_grad=True)
+    sk0 = torch.randn(2, 4, 19, 1, requires_grad=True)
+    pos = torch.arange(19)
+    rd = pos[:, None] - pos[None, :]
+    am = torch.triu(torch.full((1, 1, 19, 19), -1e9), diagonal=1)
+
+    pb_ref = bias_mod(hs0, rd, pos)
+    out_ref, _ = orig_eager(attn_mod, q0, k0, v0, am, 8**-0.5, position_bias=pb_ref, sinks=sk0)
+    out_ref.sum().backward()
+    ref_grads = [t.grad.clone() for t in (hs0, q0, k0, v0, sk0)]
+
+    for t in (hs0, q0, k0, v0, sk0):
+        t.grad = None
+    assert patch_inkling_chunked_attention(q_chunk=5)
+    pb_new = bias_mod(hs0, rd, pos)
+    assert isinstance(pb_new, tuple)
+    out_new, _ = fake_mod.eager_attention_forward(attn_mod, q0, k0, v0, am, 8**-0.5, position_bias=pb_new, sinks=sk0)
+    out_new.sum().backward()
+
+    assert torch.allclose(out_ref, out_new, atol=1e-5, rtol=1e-4)
+    for g_ref, t_new in zip(ref_grads, (hs0, q0, k0, v0, sk0), strict=True):
+        assert torch.allclose(g_ref, t_new.grad, atol=1e-5, rtol=1e-4)
+
+
+
 

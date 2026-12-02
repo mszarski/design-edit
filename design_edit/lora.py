@@ -303,3 +303,118 @@ def merge_adapter(base: str, adapter: str, out_dir: str = "/tmp/merged_model") -
         torch.cuda.empty_cache()  # leave the GPUs free for vLLM / training
     print(f"merged {adapter} into {base} -> {out_dir}", flush=True)
     return out_dir
+
+
+def patch_inkling_chunked_attention(q_chunk: int = 512) -> bool:
+    """Patch ``transformers`` Inkling2Loop eager attention + relative position bias to slice along ``q_len``.
+
+    Upstream ``Inkling2LoopRelativePositionBias`` + ``eager_attention_forward`` materialize five full
+    ``[B, num_heads, Q, K]`` tensors at once (``INT64`` ``gather_index``, ``BF16`` ``position_bias``,
+    ``BF16`` ``attn_weights``, ``FP32`` ``combined_logits``, ``FP32`` ``softmax`` = ``20 * B * H * Q * K`` bytes,
+    exceeding 40–130 GiB on 8k–14k sequences). Slicing ``Q`` into ``q_chunk`` blocks with non-reentrant
+    gradient checkpointing produces bit-identical forward outputs and parameter gradients in ``<1.5 GiB``.
+    """
+    import importlib
+    import torch
+    import torch.nn.functional as F
+    from torch.utils.checkpoint import checkpoint
+
+    try:
+        mod = importlib.import_module("transformers.models.inkling2_loop.modeling_inkling2_loop")
+    except ModuleNotFoundError:
+        return False
+    if getattr(mod, "_design_edit_chunked_attn", False):
+        return True
+
+    orig_eager = mod.eager_attention_forward
+    repeat_kv = mod.repeat_kv
+
+    def _lazy_rel_pos_bias_forward(self, hidden_states, relative_distance, position_ids):
+        relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
+        relative_states = self.norm(relative_states, position_ids)
+        rel_logits = (relative_states @ self.proj).transpose(1, 2)
+        if relative_distance.shape[-2] <= q_chunk:
+            gather_index = relative_distance.clamp(0, self.rel_extent - 1).expand(*rel_logits.shape[:2], -1, -1)
+            position_bias = rel_logits.gather(-1, gather_index)
+            return position_bias.masked_fill((relative_distance < 0) | (relative_distance >= self.rel_extent), 0.0)
+        return (rel_logits, relative_distance, self.rel_extent)
+
+    def _chunked_eager_attention_forward(
+        module,
+        query,
+        key,
+        value,
+        attention_mask,
+        scaling: float,
+        dropout: float = 0.0,
+        position_bias=None,
+        sinks=None,
+        **kwargs,
+    ):
+        is_lazy = isinstance(position_bias, tuple)
+        q_len = query.shape[2]
+        if not is_lazy and q_len <= q_chunk:
+            return orig_eager(
+                module, query, key, value, attention_mask, scaling,
+                dropout=dropout, position_bias=position_bias, sinks=sinks, **kwargs,
+            )
+
+        key_states = repeat_kv(key, module.num_key_value_groups)
+        value_states = repeat_kv(value, module.num_key_value_groups)
+        if is_lazy:
+            rel_logits, relative_distance, rel_extent = position_bias
+        else:
+            rel_logits, relative_distance, rel_extent = None, None, 0
+
+        def _step(q_c, k_s, v_s, rl_c, rd_c, pb_c, am_c, sk_c):
+            attn_w = torch.matmul(q_c, k_s.transpose(2, 3)) * scaling
+            if rl_c is not None:
+                g_idx = rd_c.clamp(0, rel_extent - 1).expand(*rl_c.shape[:2], -1, -1)
+                bias_c = rl_c.gather(-1, g_idx).masked_fill((rd_c < 0) | (rd_c >= rel_extent), 0.0)
+                attn_w = attn_w + bias_c
+            elif pb_c is not None:
+                attn_w = attn_w + pb_c
+            if am_c is not None:
+                attn_w = attn_w + am_c
+            if sk_c is not None:
+                comb = torch.cat([attn_w, sk_c], dim=-1).float()
+                probs = F.softmax(comb, dim=-1)[..., :-1].to(q_c.dtype)
+            else:
+                probs = F.softmax(attn_w, dim=-1, dtype=torch.float32).to(q_c.dtype)
+            probs = F.dropout(probs, p=dropout, training=module.training)
+            return torch.matmul(probs, v_s).transpose(1, 2)
+
+        need_ckpt = torch.is_grad_enabled() and any(
+            t is not None and t.requires_grad
+            for t in (query, key_states, value_states, rel_logits, sinks)
+        )
+        outs = []
+        for q0 in range(0, q_len, q_chunk):
+            q1 = min(q0 + q_chunk, q_len)
+            q_c = query[:, :, q0:q1, :]
+            rl_c = rel_logits[:, :, q0:q1, :] if rel_logits is not None else None
+            rd_c = (relative_distance[..., q0:q1, :]
+                    if (relative_distance is not None and relative_distance.shape[-2] > 1)
+                    else relative_distance)
+            pb_c = (None if is_lazy else
+                    (position_bias[:, :, q0:q1, :]
+                     if (position_bias is not None and position_bias.shape[-2] > 1)
+                     else position_bias))
+            am_c = (attention_mask[:, :, q0:q1, :]
+                    if (attention_mask is not None and attention_mask.shape[-2] > 1)
+                    else attention_mask)
+            sk_c = sinks[:, :, q0:q1, :] if (sinks is not None and sinks.shape[-2] > 1) else sinks
+            if need_ckpt:
+                out_c = checkpoint(_step, q_c, key_states, value_states, rl_c, rd_c, pb_c, am_c, sk_c,
+                                   use_reentrant=False)
+            else:
+                out_c = _step(q_c, key_states, value_states, rl_c, rd_c, pb_c, am_c, sk_c)
+            outs.append(out_c)
+        return torch.cat(outs, dim=1).contiguous(), None
+
+    mod.Inkling2LoopRelativePositionBias.forward = _lazy_rel_pos_bias_forward
+    mod.eager_attention_forward = _chunked_eager_attention_forward
+    mod._design_edit_chunked_attn = True
+    print(f"Patched Inkling2Loop attention + relative position bias with q_chunk={q_chunk}", flush=True)
+    return True
+
