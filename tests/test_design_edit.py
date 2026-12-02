@@ -1016,6 +1016,98 @@ def test_resolve_revision_composes_incremental_and_falls_back():
     assert resolve_revision(prompt, draft, unclosed, require_closed_think=True) == draft
 
 
+def test_merge_inkling_native_safetensors_preserves_quant_and_subdirs(tmp_path, monkeypatch):
+    import json
+    import sys
+    import types
+    import numpy as np
+    import huggingface_hub
+    from design_edit.lora import merge_inkling_native_safetensors
 
+    class FakeTensor:
+        def __init__(self, arr, dtype="bf16"):
+            self.arr = np.asarray(arr)
+            self.dtype = dtype
+
+        def to(self, dtype):
+            if dtype == "fp32":
+                return FakeTensor(self.arr.astype(np.float32), "fp32")
+            return FakeTensor(self.arr.astype(np.float32), str(dtype))
+
+        def __matmul__(self, other):
+            return FakeTensor(self.arr @ other.arr, "fp32")
+
+        def __mul__(self, scale):
+            return FakeTensor(self.arr * scale, self.dtype)
+
+        def __add__(self, other):
+            return FakeTensor(self.arr + other.arr, "fp32")
+
+    saved = {}
+    base_st = {
+        "model.llm.layers.0.attn.wq_du.weight": FakeTensor(np.ones((4, 6), dtype=np.float32), "bf16"),
+        "model.llm.layers.0.mlp.experts.0.w1.weight": FakeTensor(np.array([1, 2, 3, 4], dtype=np.uint8), "uint8"),
+    }
+    ad_st = {
+        "base_model.model.model.language_model.layers.0.self_attn.q_proj.linear.lora_A.weight": FakeTensor(np.full((2, 6), 0.5, dtype=np.float32)),
+        "base_model.model.model.language_model.layers.0.self_attn.q_proj.linear.lora_B.weight": FakeTensor(np.full((4, 2), 0.25, dtype=np.float32)),
+    }
+
+    fake_torch = types.SimpleNamespace(float32="fp32", bfloat16="bf16", Tensor=FakeTensor)
+    fake_st = types.ModuleType("safetensors")
+
+    class _SafeOpen:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def metadata(self):
+            return {"format": "pt"}
+
+        def keys(self):
+            return list(base_st.keys())
+
+        def get_tensor(self, k):
+            return base_st[k]
+
+    fake_st.safe_open = _SafeOpen
+    fake_st_torch = types.ModuleType("safetensors.torch")
+    fake_st_torch.load_file = lambda *_a, **_kw: ad_st
+    fake_st_torch.save_file = lambda tensors, dst, metadata=None: saved.update(tensors=tensors, dst=dst, metadata=metadata)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "safetensors", fake_st)
+    monkeypatch.setitem(sys.modules, "safetensors.torch", fake_st_torch)
+
+    base_dir = tmp_path / "base"
+    (base_dir / "tiktoken").mkdir(parents=True)
+    (base_dir / "tiktoken" / "tokenizer.model").write_text("dummy_tiktoken")
+    (base_dir / "hf_quant_config.json").write_text('{"quant_algo": "NVFP4"}')
+    (base_dir / "model-00001-of-00001.safetensors").write_bytes(b"stub")
+
+    ad_root = tmp_path / "adapter_repo"
+    ad_sub = ad_root / "checkpoint-10"
+    ad_sub.mkdir(parents=True)
+    (ad_sub / "adapter_config.json").write_text(json.dumps({"r": 2, "lora_alpha": 4}))
+    (ad_sub / "adapter_model.safetensors").write_bytes(b"stub")
+
+    monkeypatch.setattr(
+        huggingface_hub,
+        "snapshot_download",
+        lambda repo_id, **_kw: str(base_dir if repo_id == "caveman-so/caveling-2-mini" else ad_root),
+    )
+    out_dir = tmp_path / "merged"
+    merge_inkling_native_safetensors("caveman-so/caveling-2-mini", ["mszarski/run/checkpoint-10"], str(out_dir))
+
+    assert (out_dir / "tiktoken" / "tokenizer.model").read_text() == "dummy_tiktoken"
+    assert (out_dir / "hf_quant_config.json").exists()
+    # NVFP4 expert uint8 tensor is preserved untouched (same object & uint8 dtype):
+    assert saved["tensors"]["model.llm.layers.0.mlp.experts.0.w1.weight"] is base_st["model.llm.layers.0.mlp.experts.0.w1.weight"]
+    # BF16 attention projection receives (B @ A) * (alpha / r) = (2 * 0.25 * 0.5) * 2 = +0.5 -> 1.5:
+    assert np.allclose(saved["tensors"]["model.llm.layers.0.attn.wq_du.weight"].arr, np.full((4, 6), 1.5))
 
 

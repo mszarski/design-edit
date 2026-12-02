@@ -221,14 +221,16 @@ def merge_inkling_native_safetensors(base: str, specs: list[str], out_dir: str =
     from safetensors.torch import load_file, save_file
 
     os.makedirs(out_dir, exist_ok=True)
-    base_dir = snapshot_download(base, ignore_patterns=["eval_*", "sample_*", "*.mp4"])
+    base_dir = snapshot_download(base, ignore_patterns=["eval_*", "sample_*", "*.mp4", "prompts/*"])
     for fname in os.listdir(base_dir):
+        if fname == "model-00001-of-00001.safetensors" or fname.startswith("."):
+            continue
         src = os.path.join(base_dir, fname)
         dst = os.path.join(out_dir, fname)
-        if fname == "model-00001-of-00001.safetensors":
-            continue
         if os.path.isfile(src) and not os.path.exists(dst):
             shutil.copy(src, dst)
+        elif os.path.isdir(src) and not os.path.exists(dst):
+            shutil.copytree(src, dst)
 
     deltas: dict[str, torch.Tensor] = {}
     for spec in specs:
