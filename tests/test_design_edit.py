@@ -1111,3 +1111,58 @@ def test_merge_inkling_native_safetensors_preserves_quant_and_subdirs(tmp_path, 
     assert np.allclose(saved["tensors"]["model.llm.layers.0.attn.wq_du.weight"].arr, np.full((4, 6), 1.5))
 
 
+def test_retry_predicates_and_v17_synthesizers():
+    import random
+    from design_edit.checks import grade_checks
+    from design_edit.design_system import render_design_system, sample_design_system
+    from design_edit.revise import needs_revision_retry, needs_sampling_retry
+    from scripts.build_v17_audit_copy import synthesize_pattern_copy_item, synthesize_system_audit_item
+
+    before_dsl = 'frame#n1 "Root" layout=col gap=8\n  text#n2 "Title" text="Hi" size=16'
+    prompt = [{"role": "user", "content": f"Design:\n{before_dsl}\n\nRequest: add divider."}]
+    ok_t1 = '<|content_thinking|>ok<|end_message|><|message_model|><|content_text|>insert n1 1 rect#n84 "Div" w=80 h=2 fill=#E5E7EB<|end_message|>'
+    unclosed = "<|content_thinking|>checking #n1, checking #n2..."
+    bad_syntax = '<|content_thinking|>ok<|end_message|><|message_model|><|content_text|>set n999 size=20<|end_message|>'
+    inc_t2 = '<|content_thinking|>1px<|end_message|><|message_model|><|content_text|>set n84 h=1<|end_message|>'
+
+    assert not needs_sampling_retry(prompt, ok_t1, require_closed_think=True)
+    assert needs_sampling_retry(prompt, unclosed, require_closed_think=True)
+    assert needs_sampling_retry(prompt, bad_syntax, require_closed_think=True)
+
+    assert not needs_revision_retry(prompt, ok_t1, inc_t2, require_closed_think=True)
+    assert needs_revision_retry(prompt, ok_t1, unclosed, require_closed_think=True)
+    assert needs_revision_retry(prompt, ok_t1, bad_syntax, require_closed_think=True)
+
+    ds = sample_design_system(42)
+    ds_txt = render_design_system(ds)
+    h1, h2, body, small, cap = ds["type"]
+    sp0, sp1, sp2 = ds["spacing"][0], ds["spacing"][1], ds["spacing"][2]
+    rad = ds["radius"]
+    clean_dsl = "\n".join([
+        f'frame#n1 "Page" layout=col w=1200 gap={sp2} pad={sp2} fill={ds["page"]}',
+        f'  frame#n2 "Sidebar" layout=col w=280 gap={sp1} pad={sp2} radius={rad} fill={ds["surface"]} stroke={ds["border"]}',
+        f'    text#n3 "NavTitle" text="Modules" size={h2} weight=600 color={ds["text"]}',
+        f'    frame#n4 "Lessons" layout=col gap={sp0}',
+        f'      frame#n5 "Row" layout=row gap={sp1} pad={sp1} radius={rad} fill={ds["surface"]} stroke={ds["border"]}',
+        f'        text#n6 "Name" text="Intro" size={body} weight=500 color={ds["text"]}',
+        f'        text#n7 "Dur" text="10m" size={cap} weight=400 color={ds["text_secondary"]}',
+        f'      frame#n8 "Row" layout=row gap={sp1} pad={sp1} radius={rad} fill={ds["surface"]} stroke={ds["border"]}',
+        f'        text#n9 "Name" text="Setup" size={body} weight=500 color={ds["text"]}',
+        f'        text#n10 "Dur" text="15m" size={cap} weight=400 color={ds["text_secondary"]}',
+        f'      frame#n11 "Row" layout=row gap={sp1} pad={sp1} radius={rad} fill={ds["surface"]} stroke={ds["border"]}',
+        f'        text#n12 "Name" text="Capstone" size={body} weight=500 color={ds["text"]}',
+        f'        text#n13 "Dur" text="25m" size={cap} weight=400 color={ds["text_secondary"]}',
+        f'  frame#n20 "Main" layout=col w=800 gap={sp2} pad={sp2} radius={rad} fill={ds["surface"]} stroke={ds["border"]}',
+        f'    text#n21 "Heading" text="Course" size={h1} weight=700 color={ds["text"]}',
+        f'    text#n22 "Sub" text="Overview" size={body} weight=400 color={ds["text_secondary"]}',
+        f'    frame#n23 "Primary Button" layout=row pad={sp1} radius={rad} fill={ds["brand"]}',
+        f'      text#n24 "BtnLabel" text="Save" size={small} weight=600 color=#FFFFFF',
+    ])
+    doc = schema.parse(clean_dsl)
+    aud = synthesize_system_audit_item(doc, ds_txt, random.Random(1), item_id="a1", screen_id="s1", scoped=True)
+    assert aud is not None and aud["design_system"] == ds_txt
+    assert grade_checks(aud["before"], aud["completion"][0]["content"], aud["checks"], aud["allowed"], ds_txt)["pass"]
+
+    cpy = synthesize_pattern_copy_item(doc, ds_txt, random.Random(2), item_id="c1", screen_id="s1")
+    assert cpy is not None and cpy["design_system"] == ds_txt
+    assert grade_checks(cpy["before"], cpy["completion"][0]["content"], cpy["checks"], cpy["allowed"], ds_txt)["pass"]

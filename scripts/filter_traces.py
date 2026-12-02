@@ -25,7 +25,7 @@ from design_edit.checks import grade_checks, strip_redundant_judge_checks  # noq
 from design_edit.schema import split_reasoning, strip_fences  # noqa: E402
 
 LEAK = re.compile(r"\bhint\b|private note|\bnote\b says|reference (answer|patch|solution)|given answer|correct answer|i.m ignoring|"
-                  r"provided answer|the answer (is )?(given|provided)", re.I)
+                  r"provided answer|the answer (is )?(given|provided)|350 words|word limit", re.I)
 KEEP = ("prompt", "before", "after", "kind", "instruction", "orig_instruction", "relax", "alts", "refs", "design_system")
 
 

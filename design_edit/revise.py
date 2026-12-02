@@ -125,3 +125,55 @@ def resolve_revision(
     composed = format_patch(diff(before, after2))
     return _repack_answer(revision, composed, require_closed_think=require_closed_think) if composed.strip() else draft
 
+
+def needs_sampling_retry(prompt: list[dict], output: str, *, require_closed_think: bool = False) -> bool:
+    """Return True iff Turn-1 ``output`` has an unclosed thought / empty patch or fails ``apply_patch`` / DSL vocab."""
+    from .leak import dsl_violations
+
+    patch = strip_fences(output, require_closed_think=require_closed_think).strip()
+    if not patch:
+        return True
+    text = _design_of(prompt)
+    if text is None:
+        return False
+    before = parse(text)
+    try:
+        after = apply_patch(before, patch)
+    except (PatchError, ValueError, KeyError, IndexError):
+        return True
+    return bool(dsl_violations(before, after))
+
+
+def needs_revision_retry(
+    prompt: list[dict],
+    draft: str,
+    revision: str,
+    *,
+    require_closed_think: bool = False,
+) -> bool:
+    """Return True iff Turn-2 ``revision`` is empty/unclosed or fails to apply to both ``before`` and ``after1``."""
+    from .leak import dsl_violations
+
+    p2 = strip_fences(revision, require_closed_think=require_closed_think).strip()
+    if not p2:
+        return True
+    text = _design_of(prompt)
+    if text is None:
+        return False
+    before = parse(text)
+    try:
+        after2 = apply_patch(before, p2)
+        if not dsl_violations(before, after2):
+            return False
+    except (PatchError, ValueError, KeyError, IndexError):
+        pass
+
+    p1 = strip_fences(draft, require_closed_think=require_closed_think).strip()
+    if not p1:
+        return True
+    try:
+        after1 = apply_patch(before, p1)
+        after2 = apply_patch(after1, p2)
+        return bool(dsl_violations(before, after2))
+    except (PatchError, ValueError, KeyError, IndexError):
+        return True

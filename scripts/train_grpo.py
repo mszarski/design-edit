@@ -118,6 +118,12 @@ def main() -> None:
                          "(checks.uncovered_changes), capped at 4 changes; default 0.10")
     ap.add_argument("--keep-out-penalty", type=float, default=0.25,
                     help="checks reward: penalty subtracted whenever keep_out < 1.0 (disallowed node touched)")
+    ap.add_argument("--turn2-keep-out-penalty", type=float, default=0.0,
+                    help="checks reward: override --keep-out-penalty on Turn-2 review rows (0.0 = use --keep-out-penalty)")
+    ap.add_argument("--soft-max-tokens", type=int, default=0,
+                    help="linearly penalize completions longer than N tokens up to --max-completion-length (0 = off)")
+    ap.add_argument("--overlong-penalty", type=float, default=0.15,
+                    help="max reward penalty applied at --max-completion-length when --soft-max-tokens > 0")
     ap.add_argument("--vision", action="store_true",
                     help="enable Gemma 4 Vision multimodal GRPO via AutoProcessor (frozen vision_tower + max_soft_tokens)")
     ap.add_argument("--max-soft-tokens", type=int, default=560, choices=[70, 140, 280, 560, 1120],
@@ -323,7 +329,7 @@ def main() -> None:
     end_idx = min(start_idx + args.n_prompts, len(train))
     train = train.select(range(start_idx, end_idx))
     keep_cols = [c for c in ("prompt", "images", "image", "before", "after", "relax", "kind", "instruction",
-                             "refs", "checks", "allowed", "design_system", "criteria", "item_id")
+                             "refs", "checks", "allowed", "design_system", "criteria", "item_id", "turn")
                  if c in train.column_names]
     train = train.select_columns(keep_cols)
     use_vision = args.vision or ("images" in train.column_names) or ("image" in train.column_names)
@@ -463,24 +469,34 @@ def main() -> None:
         instrs = kw.get("instruction") or [""] * len(before)
         crits = kw.get("criteria") or [None] * len(before)
         item_ids = kw.get("item_id") or [""] * len(before)
+        turns = kw.get("turn") or ["first"] * len(before)
         staged: list = []
         subj_todo: list[tuple[int, str, str, str | None, str, str | None]] = []
-        for idx, (c, tids, b, a, r, ch, al, ds_txt, ins, crit, it_id) in enumerate(zip(
+        for idx, (c, tids, b, a, r, ch, al, ds_txt, ins, crit, it_id, trn) in enumerate(zip(
             completions, _ids_iter(completions, completion_ids), before, after, relax,
-            checks, allowed, dss, instrs, crits, item_ids
+            checks, allowed, dss, instrs, crits, item_ids, turns
         )):
+            len_pen = 0.0
+            if args.soft_max_tokens > 0 and tids is not None and len(tids) > args.soft_max_tokens:
+                span = max(1, args.max_completion_length - args.soft_max_tokens)
+                len_pen = args.overlong_penalty * min(1.0, (len(tids) - args.soft_max_tokens) / span)
             t = extract_patch(c, tids)
             if not t.strip():
-                staged.append(-0.5)
+                staged.append(-0.5 - len_pen)
                 continue
             if ch:
                 ch_clean = strip_redundant_judge_checks(ch, it_id or "")
                 g = grade_checks(b, t, ch_clean, al, ds_txt or None)
                 if not g["valid"]:
-                    staged.append(-0.5)
+                    staged.append(-0.5 - len_pen)
                     continue
                 ok, n_new = g["pass"], 0
-                extra = args.keep_out_penalty if g["keep_out"] < 1.0 else 0.0
+                ko_pen = (
+                    args.turn2_keep_out_penalty
+                    if (args.turn2_keep_out_penalty > 0.0 and trn and trn != "first")
+                    else args.keep_out_penalty
+                )
+                extra = (ko_pen if g["keep_out"] < 1.0 else 0.0) + len_pen
                 if args.uncovered_penalty:
                     try:
                         from design_edit.checks import uncovered_changes
@@ -503,7 +519,7 @@ def main() -> None:
                 staged.append((ok, g["score"], n_new, extra))
             else:
                 s_ = score(b, a, t, r)
-                staged.append(0.5 * s_.f1 + 0.5 * float(s_.exact) if s_.valid else -0.5)
+                staged.append((0.5 * s_.f1 + 0.5 * float(s_.exact) - len_pen) if s_.valid else (-0.5 - len_pen))
         if subj_todo:
             def _run_subj(item):
                 i, b, t, ds_txt, ins, crit = item

@@ -222,6 +222,12 @@ def main() -> None:
                     help="vLLM model dtype (defaults to 'auto' for NVFP4/MXFP8 Inkling/Caveling checkpoints, else 'bfloat16')")
     ap.add_argument("--temperature", type=float, default=0.0,
                     help="sampling temperature for single-pass/review decoding (default 0.0 greedy)")
+    ap.add_argument("--retry-invalid", type=int, default=0,
+                    help="max targeted re-samples when greedy decoding hits an unclosed thought or PatchError (0 = off)")
+    ap.add_argument("--retry-temperature", type=float, default=0.5,
+                    help="sampling temperature used only on --retry-invalid fallback attempts")
+    ap.add_argument("--retry-presence-penalty", type=float, default=0.1,
+                    help="presence_penalty used on --retry-invalid fallback attempts to break greedy audit loops")
     args = ap.parse_args()
     global ARGS
     ARGS = args
@@ -294,6 +300,8 @@ def main() -> None:
                                 **({"seed": 0} if args.temperature > 0 else {}))
 
         def generate(prompts):
+            from design_edit.revise import needs_revision_retry, needs_sampling_retry
+
             if args.first_image:
                 prompts = [with_first_image(p) for p in prompts]
             if args.system_suffix == "checklist":
@@ -318,6 +326,27 @@ def main() -> None:
                 # Guard Turn 1 against truncated reasoning (same failure mode as Turn 2 when <think> opens in prompt).
                 texts = [o.outputs[0].text if (o.outputs[0].finish_reason == "stop" or not thinking_on) else ""
                          for o in outs]
+                for att in range(args.retry_invalid):
+                    bad = [idx for idx, (p, t) in enumerate(zip(prompts, texts))
+                           if needs_sampling_retry(p, t, require_closed_think=thinking_on)]
+                    if not bad:
+                        break
+                    rparams = SamplingParams(
+                        temperature=args.retry_temperature,
+                        top_p=0.95,
+                        presence_penalty=args.retry_presence_penalty,
+                        max_tokens=args.max_new_tokens,
+                        skip_special_tokens=not keep_special,
+                        seed=att + 1,
+                    )
+                    routs = llm.chat([prompts[i] for i in bad], rparams, chat_template_kwargs=tkw, use_tqdm=False)
+                    recovered = 0
+                    for idx, ro in zip(bad, routs):
+                        cand = ro.outputs[0].text if (ro.outputs[0].finish_reason == "stop" or not thinking_on) else ""
+                        if cand and not needs_sampling_retry(prompts[idx], cand, require_closed_think=thinking_on):
+                            texts[idx] = cand
+                            recovered += 1
+                    print(f"Turn-1 retry #{att + 1}: recovered {recovered}/{len(bad)} invalid/unclosed outputs", flush=True)
             if not getattr(generate, "_shown", False):
                 generate._shown = True
                 for t in texts[:2]:
@@ -329,6 +358,27 @@ def main() -> None:
                               {"role": "user", "content": review_content(p, t)}] for p, t in zip(prompts, texts)]
                 outs = llm.chat(convs, params, chat_template_kwargs=tkw, use_tqdm=False)
                 revised = [o.outputs[0].text if o.outputs[0].finish_reason == "stop" else "" for o in outs]
+                for att in range(args.retry_invalid):
+                    bad = [idx for idx, (p, t, r) in enumerate(zip(prompts, texts, revised))
+                           if needs_revision_retry(p, t, r, require_closed_think=thinking_on)]
+                    if not bad:
+                        break
+                    rparams = SamplingParams(
+                        temperature=args.retry_temperature,
+                        top_p=0.95,
+                        presence_penalty=args.retry_presence_penalty,
+                        max_tokens=args.max_new_tokens,
+                        skip_special_tokens=not keep_special,
+                        seed=100 + att + 1,
+                    )
+                    routs = llm.chat([convs[i] for i in bad], rparams, chat_template_kwargs=tkw, use_tqdm=False)
+                    recovered = 0
+                    for idx, ro in zip(bad, routs):
+                        cand = ro.outputs[0].text if ro.outputs[0].finish_reason == "stop" else ""
+                        if cand and not needs_revision_retry(prompts[idx], texts[idx], cand, require_closed_think=thinking_on):
+                            revised[idx] = cand
+                            recovered += 1
+                    print(f"Turn-2 retry #{att + 1}: recovered {recovered}/{len(bad)} invalid/unclosed revisions", flush=True)
                 texts = [resolve_revision(p, t, r, require_closed_think=thinking_on)
                          for p, t, r in zip(prompts, texts, revised)]
             if args.completeness_check:

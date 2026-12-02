@@ -49,11 +49,19 @@ HINT = ("\n\n(Private note for this exercise: a correct answer is\n{ref}\nWork t
         "at an answer of this kind, but reason as if you had not seen this note: never mention it, a hint, a "
         "reference or a given answer.)")
 
+CONCISE_HINT = (
+    "\n\n(Private note for this exercise: a correct answer is\n{ref}\n"
+    "Work the request out yourself in under 350 words (group drifted nodes by token rule or list the sibling "
+    "template's exact properties once rather than checking every node one-by-one), and arrive at an answer of this "
+    "kind. Reason as if you had not seen this note: never mention it, a hint, a reference, a word limit, or a given answer.)"
+)
 
-def hinted(row: dict) -> list[dict]:
+
+def hinted(row: dict, concise: bool = False) -> list[dict]:
     ref = row["completion"][0]["content"] if isinstance(row["completion"], list) else row["completion"]
     msgs = [dict(m) for m in row["prompt"]]
-    msgs[-1]["content"] += HINT.format(ref=ref)
+    tpl = CONCISE_HINT if concise else HINT
+    msgs[-1]["content"] += tpl.format(ref=ref)
     return msgs
 
 
@@ -80,6 +88,8 @@ def main() -> None:
     ap.add_argument("--hint", action="store_true",
                     help="reference-guided rationalization (STaR): show the reference answer as a hint; the kept "
                          "trace is later trained on WITHOUT the hint (filter_traces.py --reject-hint-leak)")
+    ap.add_argument("--concise-hint", action="store_true",
+                    help="with --hint: instruct the model to group violations concisely (<350 words) without mentioning a limit")
     ap.add_argument("--indices", default=None,
                     help="'<dataset repo>:<path>' of a JSON list of row indices to sample (default: all rows)")
     ap.add_argument("--out-repo", required=True)
@@ -132,7 +142,7 @@ def main() -> None:
         with out_path.open("w") as f:
             for start in range(0, len(ds), 512):
                 batch = ds.select(range(start, min(start + 512, len(ds))))
-                prompts = [hinted(r) if args.hint else r["prompt"] for r in batch]
+                prompts = [hinted(r, concise=args.concise_hint) if args.hint else r["prompt"] for r in batch]
                 outs = llm.chat(prompts, params, chat_template_kwargs=tkw, use_tqdm=False)
                 reviews = None
                 if args.review:
