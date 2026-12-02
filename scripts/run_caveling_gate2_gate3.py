@@ -232,50 +232,64 @@ def main() -> None:
         save()
         print(f"Merged {len(all_rows)} rollout prompts -> {merged_traces}", flush=True)
 
-    # 2. Build SFT & RL datasets (text + vision)
+    # 2. Build SFT & RL datasets (text + vision) with per-substep checkpoints
     if not state.get("datasets_built"):
         sft_jsonl = ROOT / "data/v16_caveling_sft.jsonl"
-        subprocess.run(
-            [
-                sys.executable, "scripts/filter_traces.py",
-                "--dataset", args.pool_repo,
-                "--traces", str(merged_traces),
-                "--review", "--review-geometry", "--select", "median", "--max-confirm-ratio", "0.25",
-                "--out", str(sft_jsonl),
-            ],
-            cwd=str(ROOT), env=env_with_token(), check=True,
-        )
-        sft_rows = [json.loads(line) for line in open(sft_jsonl) if line.strip()]
-        create_repo(args.sft_ds_repo, repo_type="dataset", private=True, exist_ok=True, token=load_hf_token())
-        Dataset.from_list(sft_rows).push_to_hub(args.sft_ds_repo, split="train", private=True, token=load_hf_token())
-        sync_code_to_dataset(args.sft_ds_repo)
-        state["n_sft_rows"] = len(sft_rows)
+        if not state.get("sft_ds_pushed"):
+            if not sft_jsonl.exists() or sft_jsonl.stat().st_size == 0:
+                subprocess.run(
+                    [
+                        sys.executable, "scripts/filter_traces.py",
+                        "--dataset", args.pool_repo,
+                        "--traces", str(merged_traces),
+                        "--review", "--review-geometry", "--select", "median", "--max-confirm-ratio", "0.25",
+                        "--out", str(sft_jsonl),
+                    ],
+                    cwd=str(ROOT), env=env_with_token(), check=True,
+                )
+            sft_rows = [json.loads(line) for line in open(sft_jsonl) if line.strip()]
+            create_repo(args.sft_ds_repo, repo_type="dataset", private=True, exist_ok=True, token=load_hf_token())
+            Dataset.from_list(sft_rows).push_to_hub(args.sft_ds_repo, split="train", private=True, token=load_hf_token())
+            sync_code_to_dataset(args.sft_ds_repo)
+            state["n_sft_rows"] = len(sft_rows)
+            state["sft_ds_pushed"] = True
+            save()
+            print(f"Pushed {len(sft_rows)} SFT rows -> {args.sft_ds_repo}", flush=True)
 
-        subprocess.run(
-            [
-                sys.executable, "scripts/build_v14_rl.py",
-                "--dataset", args.pool_repo,
-                "--traces", str(merged_traces),
-                "--out-dir", str(ROOT / "data/v16_caveling_rl"),
-                "--geometry", "--confirm-share", "0.30", "--revert-share", "0.20",
-                "--push", args.rl_ds_repo,
-            ],
-            cwd=str(ROOT), env=env_with_token(), check=True,
-        )
-        sync_code_to_dataset(args.rl_ds_repo)
+        if not state.get("rl_ds_pushed"):
+            subprocess.run(
+                [
+                    sys.executable, "scripts/build_v14_rl.py",
+                    "--dataset", args.pool_repo,
+                    "--traces", str(merged_traces),
+                    "--out-dir", str(ROOT / "data/v16_caveling_rl"),
+                    "--geometry", "--confirm-share", "0.30", "--revert-share", "0.20",
+                    "--push", args.rl_ds_repo,
+                ],
+                cwd=str(ROOT), env=env_with_token(), check=True,
+            )
+            sync_code_to_dataset(args.rl_ds_repo)
+            state["rl_ds_pushed"] = True
+            save()
+            print(f"Pushed text RL dataset -> {args.rl_ds_repo}", flush=True)
 
-        subprocess.run(
-            [
-                sys.executable, "scripts/build_v14_rl.py",
-                "--dataset", args.pool_repo,
-                "--traces", str(merged_traces),
-                "--out-dir", str(ROOT / "data/v16_caveling_rl_vis"),
-                "--geometry", "--review-vision", "--confirm-share", "0.30", "--revert-share", "0.20",
-                "--push", args.rl_vis_ds_repo,
-            ],
-            cwd=str(ROOT), env=env_with_token(), check=True,
-        )
-        sync_code_to_dataset(args.rl_vis_ds_repo)
+        if not state.get("rl_vis_ds_pushed"):
+            subprocess.run(
+                [
+                    sys.executable, "scripts/build_v14_rl.py",
+                    "--dataset", args.pool_repo,
+                    "--traces", str(merged_traces),
+                    "--out-dir", str(ROOT / "data/v16_caveling_rl_vis"),
+                    "--geometry", "--review-vision", "--confirm-share", "0.30", "--revert-share", "0.20",
+                    "--push", args.rl_vis_ds_repo,
+                ],
+                cwd=str(ROOT), env=env_with_token(), check=True,
+            )
+            sync_code_to_dataset(args.rl_vis_ds_repo)
+            state["rl_vis_ds_pushed"] = True
+            save()
+            print(f"Pushed multimodal RL dataset -> {args.rl_vis_ds_repo}", flush=True)
+
         state["datasets_built"] = True
         save()
         print("Built & pushed SFT + RL + RL-Vision datasets!", flush=True)
