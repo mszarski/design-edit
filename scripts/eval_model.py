@@ -218,6 +218,10 @@ def main() -> None:
     ap.add_argument("--tag", default="", help="subfolder for the result files, e.g. 'think' (keeps runs apart)")
     ap.add_argument("--adapter", default=None,
                     help="LoRA adapter(s) to merge into --model first, as <repo>/<subfolder>, comma-separated to stack (SFT,RL)")
+    ap.add_argument("--dtype", default=None,
+                    help="vLLM model dtype (defaults to 'auto' for NVFP4/MXFP8 Inkling/Caveling checkpoints, else 'bfloat16')")
+    ap.add_argument("--temperature", type=float, default=0.0,
+                    help="sampling temperature for single-pass/review decoding (default 0.0 greedy)")
     args = ap.parse_args()
     global ARGS
     ARGS = args
@@ -262,23 +266,32 @@ def main() -> None:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from design_edit.evaluate import evaluate, format_report
-    from design_edit.lora import stop_token_ids
+    from design_edit.lora import is_inkling, stop_token_ids
     from design_edit.schema import split_reasoning, strip_fences
 
-    tkw = {"enable_thinking": not args.no_think}
+    inkling_mode = is_inkling(args.model)
+    if inkling_mode:
+        tkw = {"reasoning_effort": "none" if args.no_think else "xhigh"}
+    else:
+        tkw = {"enable_thinking": not args.no_think}
     if args.template_kwargs:
         tkw.update(json.loads(args.template_kwargs))
-    thinking_on = bool(tkw.get("enable_thinking", not args.no_think))
+    if inkling_mode:
+        thinking_on = tkw.get("reasoning_effort") not in ("none", 0, 0.0)
+    else:
+        thinking_on = bool(tkw.get("enable_thinking", not args.no_think))
     keep_special = args.keep_special_tokens or thinking_on
+    vllm_dtype = args.dtype or ("auto" if inkling_mode else "bfloat16")
 
     if args.vllm:
         os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
         from vllm import LLM, SamplingParams
 
-        llm = LLM(model=model_path, dtype="bfloat16", max_model_len=args.max_model_len, gpu_memory_utilization=0.9,
+        llm = LLM(model=model_path, dtype=vllm_dtype, max_model_len=args.max_model_len, gpu_memory_utilization=0.9,
                   limit_mm_per_prompt={"image": 3 if use_mm else 0})
-        params = SamplingParams(temperature=0.0, max_tokens=args.max_new_tokens,
-                                skip_special_tokens=not keep_special)
+        params = SamplingParams(temperature=args.temperature, max_tokens=args.max_new_tokens,
+                                skip_special_tokens=not keep_special,
+                                **({"seed": 0} if args.temperature > 0 else {}))
 
         def generate(prompts):
             if args.first_image:

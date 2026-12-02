@@ -74,7 +74,9 @@ def main() -> None:
     ap.add_argument("--review-geometry", action="store_true",
                     help="with --review: include rendered Chromium pixel diagnostics in review_message when a patch breaks layout")
     ap.add_argument("--max-model-len", type=int, default=8192)
-    ap.add_argument("--template-kwargs", default='{"enable_thinking": true}')
+    ap.add_argument("--dtype", default=None,
+                    help="vLLM model dtype (defaults to 'auto' for NVFP4/MXFP8 Inkling/Caveling checkpoints, else 'bfloat16')")
+    ap.add_argument("--template-kwargs", default=None)
     ap.add_argument("--hint", action="store_true",
                     help="reference-guided rationalization (STaR): show the reference answer as a hint; the kept "
                          "trace is later trained on WITHOUT the hint (filter_traces.py --reject-hint-leak)")
@@ -92,6 +94,7 @@ def main() -> None:
     from huggingface_hub import create_repo, upload_file
     from vllm import LLM, SamplingParams
 
+    from design_edit.lora import is_inkling
     from design_edit.rewards import score
 
     ds = load_dataset(args.dataset, split=args.split)
@@ -109,11 +112,16 @@ def main() -> None:
         from design_edit.lora import merge_adapter
 
         model = merge_adapter(args.model, args.adapter, "/tmp/merged")
-    llm = LLM(model=model, dtype="bfloat16", max_model_len=args.max_model_len, gpu_memory_utilization=0.92,
+    inkling_mode = is_inkling(args.model)
+    vllm_dtype = args.dtype or ("auto" if inkling_mode else "bfloat16")
+    llm = LLM(model=model, dtype=vllm_dtype, max_model_len=args.max_model_len, gpu_memory_utilization=0.92,
               limit_mm_per_prompt={"image": 0})
     params = SamplingParams(n=args.k, temperature=args.temperature, top_p=0.95, max_tokens=args.max_new_tokens,
                             skip_special_tokens=False, seed=0)
-    tkw = json.loads(args.template_kwargs)
+    if args.template_kwargs is not None:
+        tkw = json.loads(args.template_kwargs)
+    else:
+        tkw = {"reasoning_effort": "xhigh"} if inkling_mode else {"enable_thinking": True}
     rend = None
     if args.review and args.review_geometry:
         from design_edit.geometry import Renderer

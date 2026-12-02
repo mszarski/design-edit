@@ -814,3 +814,93 @@ def test_strip_redundant_judge_diff_render_and_vision_rl(monkeypatch):
     assert len(ds_arrow) == len(tr_vis)
 
 
+def test_inkling2_token_id_split_and_lora_mapping():
+    import re
+    from design_edit.lora import (
+        INKLING_ATTN_REGEX,
+        _inkling_safetensor_key,
+        is_inkling,
+        stop_token_ids,
+    )
+    from design_edit.schema import split_reasoning
+
+    class FakeInklingTokenizer:
+        eos_token_id = 200006
+        unk_token_id = None
+        _vocab = {
+            "<|message_model|>": 200001,
+            "<|content_thinking|>": 200008,
+            "<|content_text|>": 200004,
+            "<|end_message|>": 200010,
+            "<|content_model_end_sampling|>": 200006,
+            "check_n10": 10,
+            "set_patch": 11,
+            "trailing_tool": 12,
+        }
+
+        def get_vocab(self):
+            return dict(self._vocab)
+
+        def convert_tokens_to_ids(self, tok: str):
+            return self._vocab.get(tok, -1)
+
+        def decode(self, ids, skip_special_tokens: bool = False):
+            inv = {v: k for k, v in self._vocab.items()}
+            parts = []
+            for tid in ids:
+                s = inv.get(tid, "")
+                if skip_special_tokens and tid >= 200000:
+                    continue
+                if s == "check_n10":
+                    parts.append("Let us check n10.")
+                elif s == "set_patch":
+                    parts.append("set n10 gap=16\n\nset n12 color=#111827")
+                elif s == "trailing_tool":
+                    parts.append("JUNK")
+                else:
+                    parts.append(s)
+            return "".join(parts)
+
+    tok = FakeInklingTokenizer()
+    ids = [200001, 200008, 10, 200010, 200001, 200004, 11, 200010, 12, 200006]
+    stripped = tok.decode(ids, skip_special_tokens=True)
+    th, ans = split_reasoning(stripped, ids, tokenizer=tok, require_closed_think=True)
+    assert th == "Let us check n10."
+    assert ans == "set n10 gap=16\n\nset n12 color=#111827"
+
+    unclosed = [200001, 200008, 10]
+    th2, ans2 = split_reasoning(tok.decode(unclosed, skip_special_tokens=True), unclosed,
+                                tokenizer=tok, require_closed_think=True)
+    assert th2 == "Let us check n10." and ans2 == ""
+
+    stops = stop_token_ids(tok)
+    assert 200006 in stops and 200010 not in stops
+
+    assert is_inkling("caveman-so/caveling-2-mini")
+    assert is_inkling("thinkingmachines/Inkling-2-Mini")
+    assert not is_inkling("google/gemma-4-31B-it")
+
+    pat = re.compile(INKLING_ATTN_REGEX)
+    expected = {
+        "q_proj.linear": "wq_du",
+        "k_proj.linear": "wk_dv",
+        "v_proj.linear": "wv_dv",
+        "relative_position_bias.linear": "wr_du",
+        "o_proj.linear": "wo_ud",
+        "o_proj.gate_proj": "gate_attn",
+        "sink_proj": "attn_sink_proj",
+    }
+    for mod, native in expected.items():
+        full = f"base_model.model.model.language_model.layers.11.self_attn.{mod}"
+        assert pat.match(full), full
+        assert _inkling_safetensor_key(full) == f"model.llm.layers.11.attn.{native}.weight"
+    for forbidden in (
+        "base_model.model.model.vision_tower.layers.0.self_attn.q_proj",
+        "base_model.model.model.language_model.layers.6.mlp.gate",
+        "base_model.model.model.language_model.layers.6.attention_message_gate.down_proj",
+        "base_model.model.lm_head",
+    ):
+        assert not pat.match(forbidden), forbidden
+
+
+

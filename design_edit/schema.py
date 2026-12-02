@@ -217,7 +217,9 @@ def parse(text: str) -> Node:
 # Patches
 # ---------------------------------------------------------------------------
 
-_CHANNEL_TOKENS = re.compile(r"<\|(?:message|eot|end|start|channel|return|call)\|>|<turn\|>|<\|turn>[a-z]*\n?|<(?:eos|bos|pad)>")
+_CHANNEL_TOKENS = re.compile(
+    r"<\|(?:message(?:_(?:user|model|system|tool))?|content_(?:text|thinking|image|xml|model_end_sampling|tool_error|invoke_tool_(?:json|text))|end_message|begin_of_text|endoftext|eot|end|start|channel|return|call)\|>|<turn\|>|<\|turn>[a-z]*\n?|<(?:eos|bos|pad)>"
+)
 
 
 def split_reasoning(
@@ -230,22 +232,30 @@ def split_reasoning(
     """Split a raw model reply into ``(thinking, answer)``.
 
     * When ``token_ids`` and ``tokenizer`` are provided (e.g. ``completion_ids`` in ``GRPOTrainer``, which decodes
-      ``completions`` with ``skip_special_tokens=True`` and strips Gemma 4's ``<channel|>``), split directly on the
-      closing thought token ID (``<channel|>`` = 101 in Gemma 4, or ``</think>`` in Qwen) so multi-block patches with
-      blank lines are preserved and unclosed thoughts return ``""`` instead of leaking scratchpad lines.
+      ``completions`` with ``skip_special_tokens=True`` and strips Gemma 4's ``<channel|>`` or Inkling's
+      ``<|content_text|>``), split directly on the closing thought / answer-start token ID (``<channel|>`` = 101 in
+      Gemma 4, ``</think>`` in Qwen, ``<|content_text|>`` = 200004 in Inkling-2 / Caveling-2) so multi-block patches
+      with blank lines are preserved and unclosed thoughts return ``""`` instead of leaking scratchpad lines.
     * When ``require_closed_think`` is True (thinking mode on models like Qwen whose ``<think>`` opens in the prompt,
-      or Gemma when special tokens were stripped), an answer without a closing thought delimiter returns ``""``.
+      or Gemma/Inkling when special tokens were stripped), an answer without a closing thought delimiter returns ``""``.
     """
     if token_ids is not None and tokenizer is not None:
         ids = list(token_ids)
         unk_id = getattr(tokenizer, "unk_token_id", None)
-        for tok_str in ("<channel|>", "</think>"):
+        vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+        vocab_ids = set(vocab.values())
+        for tok_str in ("<channel|>", "</think>", "<|content_text|>"):
             tid = tokenizer.convert_tokens_to_ids(tok_str)
-            if isinstance(tid, int) and tid >= 0 and tid != unk_id and tid in tokenizer.get_vocab().values():
+            if isinstance(tid, int) and tid >= 0 and tid != unk_id and tid in vocab_ids:
                 if tid in ids:
                     cut = len(ids) - 1 - ids[::-1].index(tid)
+                    ans_slice = ids[cut + 1:]
+                    if tok_str == "<|content_text|>" and "<|end_message|>" in vocab:
+                        end_tid = tokenizer.convert_tokens_to_ids("<|end_message|>")
+                        if isinstance(end_tid, int) and end_tid in ans_slice:
+                            ans_slice = ans_slice[:ans_slice.index(end_tid)]
                     think_txt = tokenizer.decode(ids[:cut], skip_special_tokens=True).removeprefix("thought").strip()
-                    ans_txt = tokenizer.decode(ids[cut + 1:], skip_special_tokens=True)
+                    ans_txt = tokenizer.decode(ans_slice, skip_special_tokens=True)
                     return think_txt, strip_fences(ans_txt)
         if require_closed_think:
             return text.removeprefix("thought").strip(), ""

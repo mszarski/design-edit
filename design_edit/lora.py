@@ -15,15 +15,37 @@ DECODER_LINEAR_TARGETS = [
     "up_proj",
     "down_proj",
 ]
-VISION_AUDIO_EXCLUDE = r"(model\.(vision_tower|audio_tower)|visual)\..*"
-MOE_EXCLUDE = r"(model\.(vision_tower|audio_tower)\..*|visual\..*|.*router.*)"
+VISION_AUDIO_EXCLUDE = r"(model\.(vision_tower|audio_tower|visual)|visual)\..*"
+MOE_EXCLUDE = r"(model\.(vision_tower|audio_tower|visual)\..*|visual\..*|.*router.*|.*\.mlp\.gate\..*)"
 MOE_EXPERT_PARAMS = ["experts.gate_up_proj", "experts.down_proj"]
+# Exact 24 x 7 = 168 BF16 attention nn.Linear projections in Inkling2LoopForConditionalGeneration,
+# matching caveman-so/caveling-2-mini's BF16-only post-training recipe while leaving all 1,130
+# NVFP4/MXFP8 routed expert, router, loop-controller, vision, and MTP tensors byte-identical.
+INKLING_ATTN_REGEX = (
+    r".*language_model\.layers\.\d+\.self_attn\."
+    r"(?:(?:q_proj|k_proj|v_proj|o_proj|relative_position_bias)\.linear|o_proj\.gate_proj|sink_proj)$"
+)
+INKLING_MODULE_TO_SAFETENSOR = {
+    "q_proj.linear": "wq_du",
+    "k_proj.linear": "wk_dv",
+    "v_proj.linear": "wv_dv",
+    "relative_position_bias.linear": "wr_du",
+    "o_proj.linear": "wo_ud",
+    "o_proj.gate_proj": "gate_attn",
+    "sink_proj": "attn_sink_proj",
+}
 
 
 def is_gemma4_moe(model_name: str) -> bool:
     """True for Gemma 4 26B-A4B MoE checkpoints (128 routed 3D expert tensors + learned router)."""
     low = (model_name or "").lower()
     return "26b-a4b" in low or "26b_a4b" in low
+
+
+def is_inkling(model_name: str) -> bool:
+    """True for Thinking Machines Inkling-2 / Caveman Caveling-2 looped MoE checkpoints."""
+    low = (model_name or "").lower()
+    return any(k in low for k in ("inkling", "caveling", "varloop"))
 
 
 def build_peft_config(
@@ -34,15 +56,27 @@ def build_peft_config(
 ) -> Any:
     """Build a PEFT ``LoraConfig`` scoped to language decoder projections.
 
-    Follows ``gemma-trainer``:
-    * Excludes frozen multimodal encoders (``model.vision_tower``, ``model.audio_tower``, ``visual``) so PEFT skips
-      ``Gemma4ClippableLinear`` vision/audio layers during text fine-tuning.
+    Follows ``gemma-trainer`` & Inkling-2 rules:
+    * Excludes frozen multimodal encoders (``model.vision_tower``, ``model.audio_tower``, ``model.visual``, ``visual``)
+      so PEFT skips vision/audio layers during text or frozen-ViT fine-tuning.
     * For ``google/gemma-4-26B-A4B-it`` MoE, also targets the fused 3D routed expert parameter tensors
       (``experts.gate_up_proj``, ``experts.down_proj``) and freezes the router (``.*router.*``) to prevent collapse.
+    * For ``Inkling-2-Mini`` / ``caveling-2-mini``, targets the ``168`` BF16 decoder attention projections
+      (``INKLING_ATTN_REGEX``) while freezing NVFP4/MXFP8 routed experts, routers, loop message gates, and ViT.
     """
     from peft import LoraConfig
 
     lora_alpha = alpha if alpha is not None else 2 * r
+    if is_inkling(model_name):
+        return LoraConfig(
+            r=r,
+            lora_alpha=lora_alpha,
+            lora_dropout=dropout,
+            bias="none",
+            target_modules=INKLING_ATTN_REGEX,
+            exclude_modules=MOE_EXCLUDE,
+            task_type="CAUSAL_LM",
+        )
     kwargs: dict[str, Any] = {
         "r": r,
         "lora_alpha": lora_alpha,
@@ -59,10 +93,10 @@ def build_peft_config(
 
 def build_bnb_config(model_name: str = "") -> Any:
     """4-bit NF4 double-quantization ``BitsAndBytesConfig`` with ``bfloat16`` compute & storage."""
-    if is_gemma4_moe(model_name):
+    if is_gemma4_moe(model_name) or is_inkling(model_name):
         raise ValueError(
-            "Standard bitsandbytes 4-bit quantization skips Gemma 4 26B-A4B's fused 3D expert tensors. "
-            "Use --unsloth (FastVisionModel load_in_4bit=True) for 4-bit MoE QLoRA, or train 26B-A4B in bfloat16."
+            f"Standard bitsandbytes 4-bit quantization breaks {model_name!r} (skips 3D MoE experts and quantizes "
+            "Inkling's 3x loop message gates). Use --unsloth or native BF16-attention LoRA instead."
         )
     import torch
     from transformers import BitsAndBytesConfig
@@ -84,15 +118,20 @@ def load_unsloth_model(
     lora_r: int = 32,
     lora_alpha: int | None = None,
     load_in_4bit: bool = True,
+    finetune_mlp_modules: bool | None = None,
 ) -> tuple[Any, Any, Any]:
-    """Load a Gemma 4 (dense or 26B-A4B MoE) model + PEFT LoRA adapter via Unsloth ``FastVisionModel``.
+    """Load a Gemma 4 or Inkling-2 / Caveling-2 model + PEFT LoRA adapter via Unsloth ``FastVisionModel``.
 
     Must be called after ``import unsloth`` has run before ``trl`` / ``transformers`` / ``peft`` imports.
+    On Inkling-2 / Caveling-2, ``finetune_mlp_modules`` defaults to ``False`` so LoRA updates stay in the 168 BF16
+    attention projections and can be merged losslessly back into the native 19.5 GB NVFP4+MXFP8 safetensor checkpoint.
     Returns ``(model, processor, tokenizer)``.
     """
     import unsloth  # noqa: F401
     from unsloth import FastVisionModel
 
+    if finetune_mlp_modules is None:
+        finetune_mlp_modules = not is_inkling(model_name)
     model, processor = FastVisionModel.from_pretrained(
         model_name,
         max_seq_length=max_seq_length,
@@ -105,7 +144,7 @@ def load_unsloth_model(
         finetune_vision_layers=False,
         finetune_language_layers=True,
         finetune_attention_modules=True,
-        finetune_mlp_modules=True,  # adapts shared + all 128 routed experts on 26B-A4B while keeping router frozen
+        finetune_mlp_modules=finetune_mlp_modules,
         r=lora_r,
         lora_alpha=lora_alpha if lora_alpha is not None else 2 * lora_r,
         lora_dropout=0.0,
@@ -117,7 +156,12 @@ def load_unsloth_model(
 
 
 def stop_token_ids(tokenizer: Any) -> list[int]:
-    """EOS + Gemma 4 ``<turn|>`` (token ID 106) stop token IDs for ``model.generate``."""
+    """EOS + Gemma 4 ``<turn|>`` / Inkling-2 ``<|content_model_end_sampling|>`` stop token IDs.
+
+    Note: Inkling-2's ``<|end_message|>`` (200010) closes BOTH the thinking block and the answer block inside a single
+    assistant turn, so it must NEVER be included as a generation stop token; ``<|content_model_end_sampling|>`` (200006)
+    marks the true end of the assistant turn.
+    """
     ids: list[int] = []
     eos = getattr(tokenizer, "eos_token_id", None)
     if isinstance(eos, int):
@@ -126,12 +170,85 @@ def stop_token_ids(tokenizer: Any) -> list[int]:
         ids.extend(eos)
     unk = getattr(tokenizer, "unk_token_id", None)
     vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
-    for tok_str in ("<turn|>", "<|eot_id|>", "<|im_end|>"):
+    for tok_str in ("<turn|>", "<|eot_id|>", "<|im_end|>", "<|content_model_end_sampling|>"):
         if tok_str in vocab:
             tid = tokenizer.convert_tokens_to_ids(tok_str)
             if isinstance(tid, int) and tid >= 0 and tid != unk and tid not in ids:
                 ids.append(tid)
     return ids
+
+
+def _inkling_safetensor_key(lora_prefix: str) -> str | None:
+    """Map a PEFT/Unsloth LoRA module prefix on ``Inkling2Loop*`` to its native safetensor key."""
+    import re
+
+    m = re.search(r"layers\.(\d+)\.self_attn\.([a-z0-9_.]+)$", lora_prefix)
+    if not m:
+        return None
+    layer_idx, mod_suffix = m.group(1), m.group(2)
+    native_attr = INKLING_MODULE_TO_SAFETENSOR.get(mod_suffix)
+    if native_attr is None:
+        return None
+    return f"model.llm.layers.{layer_idx}.attn.{native_attr}.weight"
+
+
+def merge_inkling_native_safetensors(base: str, specs: list[str], out_dir: str = "/tmp/merged_model") -> str:
+    """Losslessly merge stacked BF16-attention LoRA adapters directly into Inkling-2 / Caveling-2's native
+    19.5 GB NVFP4+MXFP8 safetensor checkpoint without touching or re-quantizing any expert/vision/MTP tensor."""
+    import json
+    import torch
+    from huggingface_hub import snapshot_download
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+
+    os.makedirs(out_dir, exist_ok=True)
+    base_dir = snapshot_download(base, ignore_patterns=["eval_*", "sample_*", "*.mp4"])
+    for fname in os.listdir(base_dir):
+        src = os.path.join(base_dir, fname)
+        dst = os.path.join(out_dir, fname)
+        if fname == "model-00001-of-00001.safetensors":
+            continue
+        if os.path.isfile(src) and not os.path.exists(dst):
+            shutil.copy(src, dst)
+
+    deltas: dict[str, torch.Tensor] = {}
+    for spec in specs:
+        repo, sub = spec.rsplit("/", 1)
+        ckpt_root = snapshot_download(repo, allow_patterns=[f"{sub}/adapter_*"])
+        ckpt = os.path.join(ckpt_root, sub)
+        cfg = json.load(open(os.path.join(ckpt, "adapter_config.json")))
+        r = float(cfg["r"])
+        alpha = float(cfg.get("lora_alpha", r))
+        scale = alpha / r
+        st_path = os.path.join(ckpt, "adapter_model.safetensors")
+        sd = load_file(st_path, device="cpu")
+        a_keys = [k for k in sd if ".lora_A." in k]
+        for ak in a_keys:
+            bk = ak.replace(".lora_A.", ".lora_B.")
+            prefix = ak.split(".lora_A.", 1)[0]
+            native_key = _inkling_safetensor_key(prefix)
+            if native_key is None:
+                raise ValueError(
+                    f"LoRA tensor {ak!r} does not map to a native BF16 Inkling attention projection; "
+                    "use full dequantized merge for expert/MLP adapters."
+                )
+            upd = (sd[bk].to(torch.float32) @ sd[ak].to(torch.float32)) * scale
+            deltas[native_key] = deltas[native_key] + upd if native_key in deltas else upd
+
+    src_st = os.path.join(base_dir, "model-00001-of-00001.safetensors")
+    dst_st = os.path.join(out_dir, "model-00001-of-00001.safetensors")
+    tensors: dict[str, torch.Tensor] = {}
+    metadata: dict[str, str] | None = None
+    with safe_open(src_st, framework="pt", device="cpu") as f:
+        metadata = f.metadata()
+        for k in f.keys():
+            t = f.get_tensor(k)
+            if k in deltas:
+                t = (t.to(torch.float32) + deltas[k]).to(torch.bfloat16)
+            tensors[k] = t
+    save_file(tensors, dst_st, metadata=metadata)
+    print(f"merged {len(deltas)} BF16 attention tensors from {specs} into native NVFP4/MXFP8 {out_dir}", flush=True)
+    return out_dir
 
 
 def merge_adapter(base: str, adapter: str, out_dir: str = "/tmp/merged_model") -> str:
@@ -143,6 +260,8 @@ def merge_adapter(base: str, adapter: str, out_dir: str = "/tmp/merged_model") -
     from trl.trainer.utils import create_model_from_path
 
     specs = [s.strip() for s in adapter.split(",") if s.strip()]
+    if is_inkling(base):
+        return merge_inkling_native_safetensors(base, specs, out_dir=out_dir)
     # Merge in fp32 when stacking multiple adapters so intermediate bf16 mantissa rounding doesn't accumulate.
     load_dtype = torch.float32 if len(specs) > 1 else torch.bfloat16
     merged = create_model_from_path(base, dtype=load_dtype, device_map="cpu")  # "auto" would spread it over the GPUs
