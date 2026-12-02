@@ -208,6 +208,31 @@ def main() -> None:
     if args.vllm_server:
         env = dict(os.environ, CUDA_VISIBLE_DEVICES="1", VLLM_USE_FLASHINFER_SAMPLER="0")
         env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+        if is_inkling(base_model):
+            vllm_spec = importlib.util.find_spec("vllm")
+            if vllm_spec and vllm_spec.submodule_search_locations:
+                ink_py = Path(vllm_spec.submodule_search_locations[0]) / "models/inkling2/nvidia/model.py"
+                if ink_py.is_file():
+                    src_txt = ink_py.read_text()
+                    old_tail = (
+                        "        if self.visual is not None:\n"
+                        '            loaded |= {f"visual.{n}" for n in self.visual.load_weights(visual_weights)}\n'
+                        "        if missing := params.keys() - loaded:\n"
+                        '            raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")\n'
+                        "        return loaded"
+                    )
+                    new_tail = (
+                        "        if self.visual is not None and visual_weights:\n"
+                        '            loaded |= {f"visual.{n}" for n in self.visual.load_weights(visual_weights)}\n'
+                        '        if not getattr(self, "_initial_load_done", False):\n'
+                        "            if missing := params.keys() - loaded:\n"
+                        '                raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")\n'
+                        "            self._initial_load_done = True\n"
+                        "        return loaded"
+                    )
+                    if old_tail in src_txt:
+                        ink_py.write_text(src_txt.replace(old_tail, new_tail, 1))
+                        print(f"Patched {ink_py} for partial 168-tensor BF16 RL weight sync", flush=True)
         serve_cmd = ["trl", "vllm-serve", "--model", args.model, "--tensor-parallel-size", "1",
                      "--max-model-len", str(args.max_model_len), "--gpu-memory-utilization", "0.9"]
         if args.vision:
@@ -593,12 +618,18 @@ def main() -> None:
 
         _orig_iter_named = trainer.vllm_generation._iter_named_params
 
+        _INKLING_SYNC_SUFFIXES = (
+            ".attn.wq_du.weight", ".attn.wr_du.weight", ".attn.gate_attn.weight",
+            ".attn.attn_sink_proj.weight", ".attn.wk_dv.weight", ".attn.wv_dv.weight",
+            ".attn.wo_ud.weight",
+        )
+
         def _inkling_iter_named_params():
             for name, weight in _orig_iter_named():
                 if name.endswith(".weight"):
                     native_name = _inkling_safetensor_key(name.removesuffix(".weight"))
-                    if native_name is not None:
-                        yield native_name, weight
+                    if native_name is not None and native_name.endswith(_INKLING_SYNC_SUFFIXES):
+                        yield native_name, weight.to(torch.bfloat16)
 
         trainer.vllm_generation._iter_named_params = _inkling_iter_named_params
     if use_vision:
