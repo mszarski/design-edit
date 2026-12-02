@@ -7,12 +7,13 @@ A small, open version of the recipe in Figma's
 It generates synthetic and LLM-authored `(design_system, design, request) → minimal edit patch` tasks, gates them with deterministic structural + Chromium geometry checks, and trains open reasoning models (`google/gemma-4-31B-it`) with two-turn self-review GRPO:
 
 ```
-Current v14.1 pipeline (see PIPELINE.md):
+Current v15 pipeline (see PIPELINE.md & NEXT_STEPS.md — 0 external LLM judge calls):
   1. DSL + seeded design_system (schema.py, design_system.py) + hard benchmark gate FIRST (eval_v3/tool.py)
-  2. Disjoint prompt pool: procedural + v2.2-checked realistic + hard v3-style items w/ cross-family vetting
-  3. Base Gemma 4 31B thinking rollouts (k=8) ──► build_v14_rl.py (Turn-1 + Turn-2 review_repair / confirm)
-  4. Two-turn GRPO (train_grpo.py + lora.py: checks + DS lint + 4px Chromium geometry + subjective judge)
-  5. Gated selection on k=4 heldout & dev ──► single-shot test w/ --revise-rounds 1 (eval_v3: 0.886, v2.2: 0.955)
+  2. Disjoint prompt pool: procedural + v2.2-checked realistic + hard v3-style items w/ 0 "judge" markers (checks.py)
+  3. Base Gemma 4 31B thinking rollouts (k=8) ──► build_v14_rl.py (first + review_repair / confirm / revert + BEFORE|AFTER #id diff)
+  4. Two-turn multimodal GRPO (train_grpo.py + lora.py: deterministic checks + DS lint + 4px Chromium geometry + keep-out penalties)
+  5. Gated selection on k=4 heldout & dev ──► single-shot test w/ --revise-rounds 1 --review-geometry --review-image-structural
+     (eval_v3: dev 0.932 / test pass_geo 0.875, full n=176 pass_geo 0.903 w/ 0/176 layout bugs; eval_v2.2: dev 0.944 / test 0.940)
 
 Original v1 prototype (chronological log below):
 generator.py ──► designs ──► edits.py ──► (before, request, after) ──► schema.diff ──► reference patch
