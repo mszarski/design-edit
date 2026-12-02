@@ -427,8 +427,8 @@ python3 /tmp/repo/code/scripts/train_grpo.py \\
   --vllm-server --vision --reward checks --geometry \\
   --uncovered-penalty 0.10 --keep-out-penalty 0.25 \\
   --lr 2e-5 --beta 0.01 --lora-r 32 \\
-  --num-generations 8 --batch-size 2 --grad-accum 16 \\
-  --max-completion-length 6144 --max-model-len 16384 \\
+  --num-generations 8 --batch-size 1 --grad-accum 32 \\
+  --max-completion-length 5120 --max-model-len 14336 \\
   --max-steps 20 --save-steps 10 --logging-steps 2 \\
   --adapter-only --report-to none
 """,
