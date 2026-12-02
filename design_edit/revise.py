@@ -61,3 +61,67 @@ def review_message(prompt: list[dict], output: str, *, renderer: Any = None) -> 
         ds=ds,
         geo_fix=geo_fix,
     )
+
+
+def _repack_answer(raw_revision: str, new_patch: str, *, require_closed_think: bool = False) -> str:
+    """Preserve ``raw_revision``'s reasoning block while replacing its patch body."""
+    from .schema import split_reasoning
+
+    th, _ = split_reasoning(raw_revision, require_closed_think=require_closed_think)
+    if not th:
+        return new_patch
+    if "<|content_text|>" in raw_revision:
+        return f"<|content_thinking|>{th}<|end_message|><|message_model|><|content_text|>{new_patch}<|end_message|>"
+    if "<channel|>" in raw_revision:
+        return f"<|channel>thought\n{th}<channel|>{new_patch}"
+    return f"<think>\n{th}\n</think>\n{new_patch}"
+
+
+def resolve_revision(
+    prompt: list[dict],
+    draft: str,
+    revision: str,
+    *,
+    require_closed_think: bool = False,
+) -> str:
+    """Resolve a Turn-2 ``revision`` against the original design and Turn-1 ``draft``.
+
+    1. If ``revision`` contains no patch (or an unclosed thought block), keep ``draft``.
+    2. If ``revision`` applies directly to ``before``, return ``revision`` unchanged.
+    3. If ``revision`` fails on ``before`` (e.g. an incremental delta targeting nodes inserted into
+       ``Resulting design:`` in Turn 1), try applying ``revision`` on top of ``after1 = apply_patch(before, draft)``
+       and compose ``diff(before, after2)`` into a canonical complete patch relative to ``before``.
+    4. If ``revision`` applies to neither ``before`` nor ``after1`` while ``draft`` applies cleanly to ``before``,
+       keep ``draft`` rather than overwriting a valid patch with a ``PatchError``.
+    """
+    from .schema import diff, docs_equal, format_patch
+
+    p2 = strip_fences(revision, require_closed_think=require_closed_think).strip()
+    if not p2:
+        return draft
+    text = _design_of(prompt)
+    if text is None:
+        return revision
+    before = parse(text)
+    try:
+        apply_patch(before, p2)
+        return revision
+    except (PatchError, ValueError, KeyError, IndexError):
+        pass
+
+    p1 = strip_fences(draft, require_closed_think=require_closed_think).strip()
+    if not p1:
+        return revision
+    try:
+        after1 = apply_patch(before, p1)
+    except (PatchError, ValueError, KeyError, IndexError):
+        return revision
+    try:
+        after2 = apply_patch(after1, p2)
+    except (PatchError, ValueError, KeyError, IndexError):
+        return draft
+    if docs_equal(before, after2):
+        return draft
+    composed = format_patch(diff(before, after2))
+    return _repack_answer(revision, composed, require_closed_think=require_closed_think) if composed.strip() else draft
+

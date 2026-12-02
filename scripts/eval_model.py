@@ -323,12 +323,14 @@ def main() -> None:
                 for t in texts[:2]:
                     print("raw output sample:", repr(t[:200]), flush=True)
             for _ in range(args.revise_rounds):  # propose -> apply -> review -> revise
+                from design_edit.revise import resolve_revision
+
                 convs = [p + [{"role": "assistant", "content": strip_fences(t, require_closed_think=thinking_on)},
                               {"role": "user", "content": review_content(p, t)}] for p, t in zip(prompts, texts)]
                 outs = llm.chat(convs, params, chat_template_kwargs=tkw, use_tqdm=False)
                 revised = [o.outputs[0].text if o.outputs[0].finish_reason == "stop" else "" for o in outs]
-                texts = [r if strip_fences(r, require_closed_think=thinking_on).strip() else t
-                         for r, t in zip(revised, texts)]
+                texts = [resolve_revision(p, t, r, require_closed_think=thinking_on)
+                         for p, t, r in zip(prompts, texts, revised)]
             if args.completeness_check:
                 convs = [p + [{"role": "assistant", "content": strip_fences(t, require_closed_think=thinking_on)},
                               {"role": "user", "content": completeness_content(p, t)}] for p, t in zip(prompts, texts)]

@@ -983,5 +983,39 @@ def test_patch_inkling_chunked_attention_equivalence(monkeypatch):
         assert torch.allclose(g_ref, t_new.grad, atol=1e-5, rtol=1e-4)
 
 
+def test_resolve_revision_composes_incremental_and_falls_back():
+    from design_edit.revise import resolve_revision
+
+    before_dsl = 'frame#n1 "Root" layout=col gap=8\n  text#n2 "Title" text="Hi" size=16'
+    prompt = [{"role": "user", "content": f"Design:\n{before_dsl}\n\nRequest: add a divider and tweak size."}]
+    draft = (
+        '<|content_thinking|>insert divider<|end_message|><|message_model|><|content_text|>'
+        'insert n1 1 rect#n84 "Divider" w=100 h=2 fill=#E5E7EB<|end_message|>'
+    )
+    # 1. Incremental Turn-2 delta targeting inserted node n84 composes cleanly with draft:
+    inc_rev = (
+        "<|content_thinking|>make divider 1px<|end_message|><|message_model|><|content_text|>"
+        "set n84 h=1<|end_message|>"
+    )
+    out = resolve_revision(prompt, draft, inc_rev, require_closed_think=True)
+    th, ans = schema.split_reasoning(out, require_closed_think=True)
+    assert th == "make divider 1px"
+    applied = schema.apply_patch(schema.parse(before_dsl), ans.strip())
+    assert schema.find(applied, "n84")["props"]["h"] == 1
+
+    # 2. Complete valid Turn-2 patch is returned unchanged:
+    full_rev = '<|content_thinking|>ok<|end_message|><|message_model|><|content_text|>set n2 size=20<|end_message|>'
+    assert resolve_revision(prompt, draft, full_rev, require_closed_think=True) == full_rev
+
+    # 3. Broken Turn-2 PatchError falls back to valid Turn-1 draft instead of clobbering it:
+    bad_rev = '<|content_thinking|>oops<|end_message|><|message_model|><|content_text|>set n999 size=20<|end_message|>'
+    assert resolve_revision(prompt, draft, bad_rev, require_closed_think=True) == draft
+
+    # 4. Unclosed Turn-2 thinking block falls back to Turn-1 draft:
+    unclosed = "<|content_thinking|>looping forever without end"
+    assert resolve_revision(prompt, draft, unclosed, require_closed_think=True) == draft
+
+
+
 
 
