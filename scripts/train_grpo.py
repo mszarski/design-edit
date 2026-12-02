@@ -233,6 +233,50 @@ def main() -> None:
                     if old_tail in src_txt:
                         ink_py.write_text(src_txt.replace(old_tail, new_tail, 1))
                         print(f"Patched {ink_py} for partial 168-tensor BF16 RL weight sync", flush=True)
+                life_py = Path(vllm_spec.submodule_search_locations[0]) / "model_executor/model_loader/reload/lifecycle.py"
+                if life_py.is_file():
+                    life_txt = life_py.read_text()
+                    old_life = (
+                        "def start_reload(model: torch.nn.Module) -> None:\n"
+                        '    """Begin a weight update in the configured mode."""\n'
+                        "    global _weight_update_active\n"
+                        "    if reloads_directly(model):\n"
+                        "        begin_direct_reload(model)\n"
+                        "    else:\n"
+                        "        initialize_layerwise_reload(model)\n"
+                        "    _weight_update_active = True\n"
+                        "\n"
+                        "\n"
+                        "def finish_reload(\n"
+                        "    model: torch.nn.Module, model_config: ModelConfig, device: torch.device\n"
+                        ") -> None:\n"
+                        '    """Complete the weight update `start_reload` began."""\n'
+                        "    global _weight_update_active\n"
+                        "    _weight_update_active = False\n"
+                        "    if reloads_directly(model):\n"
+                        "        finish_direct_reload(model, model_config, device)\n"
+                        "    else:\n"
+                        "        finalize_layerwise_reload(model, model_config)"
+                    )
+                    new_life = (
+                        "def start_reload(model: torch.nn.Module) -> None:\n"
+                        '    """Begin a partial BF16 attention weight update without touching NVFP4/MXFP8 experts."""\n'
+                        "    global _weight_update_active\n"
+                        "    _weight_update_active = True\n"
+                        "\n"
+                        "\n"
+                        "def finish_reload(\n"
+                        "    model: torch.nn.Module, model_config: ModelConfig, device: torch.device\n"
+                        ") -> None:\n"
+                        '    """Complete the partial BF16 attention weight update."""\n'
+                        "    global _weight_update_active\n"
+                        "    _weight_update_active = False\n"
+                        '    if device.type != "cpu":\n'
+                        "        torch.accelerator.synchronize()"
+                    )
+                    if old_life in life_txt:
+                        life_py.write_text(life_txt.replace(old_life, new_life, 1))
+                        print(f"Patched {life_py} to preserve NVFP4/MXFP8 expert layouts during BF16 RL sync", flush=True)
         serve_cmd = ["trl", "vllm-serve", "--model", args.model, "--tensor-parallel-size", "1",
                      "--max-model-len", str(args.max_model_len), "--gpu-memory-utilization", "0.9"]
         if args.vision:
