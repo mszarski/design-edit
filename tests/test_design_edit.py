@@ -894,6 +894,14 @@ def test_inkling2_token_id_split_and_lora_mapping():
         full = f"base_model.model.model.language_model.layers.11.self_attn.{mod}"
         assert pat.match(full), full
         assert _inkling_safetensor_key(full) == f"model.llm.layers.11.attn.{native}.weight"
+    assert (
+        _inkling_safetensor_key("base_model.model.model.language_model.layers.5.self_attn.k_proj.sconv.weight_proj")
+        == "model.llm.layers.5.attn.k_sconv.weight_proj"
+    )
+    assert (
+        _inkling_safetensor_key("base_model.model.model.language_model.layers.6.q_message_gate.down_proj")
+        == "model.llm.layers.6.controllers.attn.down_weight"
+    )
     for forbidden in (
         "base_model.model.model.vision_tower.layers.0.self_attn.q_proj",
         "base_model.model.model.language_model.layers.6.mlp.gate",

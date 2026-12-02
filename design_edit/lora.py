@@ -26,13 +26,29 @@ INKLING_ATTN_REGEX = (
     r"(?:(?:q_proj|k_proj|v_proj|o_proj|relative_position_bias)\.linear|o_proj\.gate_proj|sink_proj)$"
 )
 INKLING_MODULE_TO_SAFETENSOR = {
-    "q_proj.linear": "wq_du",
-    "k_proj.linear": "wk_dv",
-    "v_proj.linear": "wv_dv",
-    "relative_position_bias.linear": "wr_du",
-    "o_proj.linear": "wo_ud",
-    "o_proj.gate_proj": "gate_attn",
-    "sink_proj": "attn_sink_proj",
+    "q_proj.linear": "attn.wq_du.weight",
+    "k_proj.linear": "attn.wk_dv.weight",
+    "v_proj.linear": "attn.wv_dv.weight",
+    "relative_position_bias.linear": "attn.wr_du.weight",
+    "o_proj.linear": "attn.wo_ud.weight",
+    "o_proj.gate_proj": "attn.gate_attn.weight",
+    "sink_proj": "attn.attn_sink_proj.weight",
+    "k_proj.sconv.weight_proj": "attn.k_sconv.weight_proj",
+    "v_proj.sconv.weight_proj": "attn.v_sconv.weight_proj",
+}
+INKLING_GATE_TO_SAFETENSOR = {
+    ("q_message_gate", "down_proj"): "controllers.attn.down_weight",
+    ("q_message_gate", "message_gate_proj"): "controllers.attn.gain_weight",
+    ("q_message_gate", "forget_gate_proj"): "controllers.attn.forget_weight",
+    ("k_message_gate", "down_proj"): "controllers.k.down_weight",
+    ("k_message_gate", "message_gate_proj"): "controllers.k.gain_weight",
+    ("k_message_gate", "forget_gate_proj"): "controllers.k.forget_weight",
+    ("v_message_gate", "down_proj"): "controllers.v.down_weight",
+    ("v_message_gate", "message_gate_proj"): "controllers.v.gain_weight",
+    ("v_message_gate", "forget_gate_proj"): "controllers.v.forget_weight",
+    ("mlp_message_gate", "down_proj"): "controllers.mlp.down_weight",
+    ("mlp_message_gate", "message_gate_proj"): "controllers.mlp.gain_weight",
+    ("mlp_message_gate", "forget_gate_proj"): "controllers.mlp.forget_weight",
 }
 
 
@@ -123,8 +139,8 @@ def load_unsloth_model(
     """Load a Gemma 4 or Inkling-2 / Caveling-2 model + PEFT LoRA adapter via Unsloth ``FastVisionModel``.
 
     Must be called after ``import unsloth`` has run before ``trl`` / ``transformers`` / ``peft`` imports.
-    On Inkling-2 / Caveling-2, ``finetune_mlp_modules`` defaults to ``False`` so LoRA updates stay in the 168 BF16
-    attention projections and can be merged losslessly back into the native 19.5 GB NVFP4+MXFP8 safetensor checkpoint.
+    On Inkling-2 / Caveling-2, ``finetune_mlp_modules`` defaults to ``False`` so LoRA updates stay in BF16
+    attention/gate projections and merge losslessly back into the native 19.5 GB NVFP4+MXFP8 safetensor checkpoint.
     Returns ``(model, processor, tokenizer)``.
     """
     import unsloth  # noqa: F401
@@ -179,17 +195,20 @@ def stop_token_ids(tokenizer: Any) -> list[int]:
 
 
 def _inkling_safetensor_key(lora_prefix: str) -> str | None:
-    """Map a PEFT/Unsloth LoRA module prefix on ``Inkling2Loop*`` to its native safetensor key."""
+    """Map a PEFT/Unsloth LoRA module prefix on ``Inkling2Loop*`` to its native BF16 safetensor key."""
     import re
 
     m = re.search(r"layers\.(\d+)\.self_attn\.([a-z0-9_.]+)$", lora_prefix)
-    if not m:
-        return None
-    layer_idx, mod_suffix = m.group(1), m.group(2)
-    native_attr = INKLING_MODULE_TO_SAFETENSOR.get(mod_suffix)
-    if native_attr is None:
-        return None
-    return f"model.llm.layers.{layer_idx}.attn.{native_attr}.weight"
+    if m:
+        layer_idx, mod_suffix = m.group(1), m.group(2)
+        native_attr = INKLING_MODULE_TO_SAFETENSOR.get(mod_suffix)
+        return f"model.llm.layers.{layer_idx}.{native_attr}" if native_attr else None
+    mg = re.search(r"layers\.(\d+)\.((?:q|k|v|mlp)_message_gate)\.([a-z0-9_]+)$", lora_prefix)
+    if mg:
+        layer_idx, gate_name, proj_name = mg.group(1), mg.group(2), mg.group(3)
+        native_gate = INKLING_GATE_TO_SAFETENSOR.get((gate_name, proj_name))
+        return f"model.llm.layers.{layer_idx}.{native_gate}" if native_gate else None
+    return None
 
 
 def merge_inkling_native_safetensors(base: str, specs: list[str], out_dir: str = "/tmp/merged_model") -> str:
