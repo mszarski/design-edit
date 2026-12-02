@@ -151,7 +151,7 @@ def launch_checkpoint_evals(ck_label: str, adapter_spec: str, rl_dataset: str, t
     j_ev3 = launch_detached_uv_job(
         name=f"{slug_prefix}-ev3-{ck_label}",
         flavor="h200",
-        timeout="1h",
+        timeout="2h" if vision else "1h",
         script="scripts/eval_model.py",
         script_args=[
             "--dataset", ev3_repo,
@@ -165,7 +165,7 @@ def launch_checkpoint_evals(ck_label: str, adapter_spec: str, rl_dataset: str, t
     j_ev22 = launch_detached_uv_job(
         name=f"{slug_prefix}-ev22-{ck_label}",
         flavor="h200",
-        timeout="1h",
+        timeout="2h",
         script="scripts/eval_model.py",
         script_args=[
             "--dataset", ev2_repo,
