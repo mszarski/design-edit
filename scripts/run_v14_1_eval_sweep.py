@@ -503,27 +503,38 @@ def main() -> None:
 
         # 3. Auto-recover if training job errored mid-run
         if t_stage == "ERROR" and args.auto_recover and state.get("recoveries", 0) < 2:
-            done_cks = [ck for ck in target_cks if f"checkpoint-{ck}/adapter_model.safetensors" in ckpt_files]
+            done_cks = [
+                ck for ck in target_cks
+                if (f"checkpoint-{ck}/adapter_model.safetensors" in ckpt_files
+                    or ck in step_commits
+                    or f"ck{ck + args.ck_offset}" in state.get("checkpoints", {}))
+            ]
             last_ck = max(done_cks) if done_cks else 0
             rem_steps = max(target_cks) - last_ck
             if rem_steps > 0:
                 state["recoveries"] = state.get("recoveries", 0) + 1
                 rec_out = f"{args.final_repo}-r{state['recoveries']}"
-                new_base = f"{args.ckpt_repo}/checkpoint-{last_ck}" if last_ck > 0 else ""
-                if args.base_adapter and new_base:
-                    new_base = f"{args.base_adapter},{new_base}"
-                elif args.base_adapter:
-                    new_base = args.base_adapter
+                ck_key = f"ck{last_ck + args.ck_offset}"
+                if last_ck > 0 and ck_key in state.get("checkpoints", {}):
+                    new_base = state["checkpoints"][ck_key]["adapter"]
+                else:
+                    new_base = f"{args.ckpt_repo}/checkpoint-{last_ck}" if last_ck > 0 else ""
+                    if args.base_adapter and new_base:
+                        new_base = f"{args.base_adapter},{new_base}"
+                    elif args.base_adapter:
+                        new_base = args.base_adapter
+                skip_n = (last_ck + args.ck_offset) * 4
                 rec_args = [
                     "--dataset", args.rl_dataset, "--split", "train",
                     "--model", args.model, "--output", rec_out,
                     "--vllm-server", "--reward", "checks", "--geometry",
                     "--uncovered-penalty", "0.10", "--keep-out-penalty", "0.25", "--mask-truncated", "--beta", "0.01",
-                    "--lr", "2e-5" if args.vision else "1e-5", "--lr-scheduler", "cosine",
+                    "--lr", "1e-5", "--lr-scheduler", "cosine",
                     "--max-grad-norm", "0.5", "--weight-decay", "0.01",
                     "--batch-size", "2", "--grad-accum", "16", "--num-generations", "8",
                     "--max-completion-length", "4096", "--max-model-len", "16384" if args.vision else "12288",
                     "--logging-steps", "2", "--save-steps", "10", "--max-steps", str(rem_steps),
+                    "--skip-prompts", str(skip_n),
                     "--n-eval", "0", "--adapter-only", "--report-to", "none",
                 ]
                 if args.vision:

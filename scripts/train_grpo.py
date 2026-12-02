@@ -158,6 +158,8 @@ def main() -> None:
     ap.add_argument("--max-steps", type=int, default=-1)
     ap.add_argument("--logging-steps", type=int, default=5)
     ap.add_argument("--vllm", action="store_true", help="use vLLM (colocate) for fast rollouts")
+    ap.add_argument("--seed", type=int, default=1, help="dataset shuffle seed")
+    ap.add_argument("--skip-prompts", type=int, default=0, help="skip first N shuffled prompts for continuation runs")
     ap.add_argument("--n-eval", type=int, default=0)
     ap.add_argument("--eval-batch", type=int, default=4)
     args = ap.parse_args()
@@ -242,7 +244,10 @@ def main() -> None:
     if args.kinds:
         keep = set(args.kinds.split(","))
         train = train.filter(lambda r: r["kind"] in keep)
-    train = train.shuffle(seed=1).select(range(min(args.n_prompts, len(train))))
+    train = train.shuffle(seed=args.seed)
+    start_idx = min(max(0, args.skip_prompts), len(train))
+    end_idx = min(start_idx + args.n_prompts, len(train))
+    train = train.select(range(start_idx, end_idx))
     keep_cols = [c for c in ("prompt", "images", "image", "before", "after", "relax", "kind", "instruction",
                              "refs", "checks", "allowed", "design_system", "criteria", "item_id")
                  if c in train.column_names]
