@@ -4,16 +4,18 @@
 
 A small, open version of the recipe in Figma's
 ["How we're training a Figma-fluent editing model"](https://www.figma.com/blog/training-a-figma-fluent-editing-model/).
-It generates synthetic and LLM-authored `(design_system, design, request) → minimal edit patch` tasks, gates them with deterministic structural + Chromium geometry checks, and trains open reasoning models (`google/gemma-4-31B-it`) with two-turn self-review GRPO:
+It generates synthetic and LLM-authored `(design_system, design, request) → minimal edit patch` tasks, gates them with deterministic structural + Chromium geometry checks, and trains open reasoning models (`google/gemma-4-31B-it` and local-runnable `19.5 GB` NVFP4+MXFP8 `caveman-so/caveling-2-mini`) with two-turn multimodal self-review GRPO:
 
 ```
-Current v15 pipeline (see PIPELINE.md & NEXT_STEPS.md — 0 external LLM judge calls):
+Current v15–v16 pipeline (see PIPELINE.md & NEXT_STEPS.md — 0 external LLM judge calls):
   1. DSL + seeded design_system (schema.py, design_system.py) + hard benchmark gate FIRST (eval_v3/tool.py)
   2. Disjoint prompt pool: procedural + v2.2-checked realistic + hard v3-style items w/ 0 "judge" markers (checks.py)
-  3. Base Gemma 4 31B thinking rollouts (k=8) ──► build_v14_rl.py (first + review_repair / confirm / revert + BEFORE|AFTER #id diff)
+  3. On-policy thinking rollouts ──► build_v14_rl.py (first + review_repair / confirm / revert + BEFORE|AFTER #id diff)
   4. Two-turn multimodal GRPO (train_grpo.py + lora.py: deterministic checks + DS lint + 4px Chromium geometry + keep-out penalties)
-  5. Gated selection on k=4 heldout & dev ──► single-shot test w/ --revise-rounds 1 --review-geometry --review-image-structural
-     (eval_v3: dev 0.932 / test pass_geo 0.875, full n=176 pass_geo 0.903 w/ 0/176 layout bugs; eval_v2.2: dev 0.944 / test 0.940)
+  5. Gated selection on k=4 heldout & dev ──► single-shot test w/ --revise-rounds 1 --review-geometry (+ resolve_revision):
+     • v15 Gemma 4 31B (62 GB BF16, --review-image-structural): eval_v3 test pass_geo 0.875 / full 0.903 (0/176 layout bugs); eval_v2.2 test 0.940
+     • v16 Caveling-2-Mini (19.5 GB native NVFP4+MXFP8, mszarski/design-edit-caveling-v16, --review-image):
+       eval_v2.2 test det_pass 0.965 / pass_geo 0.955 (all-time best, 18.2 GiB VRAM); eval_v3 full pass_geo 0.807 (0/176 layout bugs, v3_multi_step 1.000 test)
 
 Original v1 prototype (chronological log below):
 generator.py ──► designs ──► edits.py ──► (before, request, after) ──► schema.diff ──► reference patch
@@ -1426,39 +1428,35 @@ compared against plain Qwen *with* reasoning. `design-edit-sft27b` (trained no-t
   exactly as at inference (`--match-inference-prompt`).
 
 ### Where it stands
-**Update (`v14.1`, Gemma 4 31B + two-turn review GRPO + Unsloth QLoRA — see [`PLAN_v14.md`](PLAN_v14.md) and [`PIPELINE.md`](PIPELINE.md)):**
-Fixing the silent reward/data bugs from `v12–v14` (preserving `"design_system"` through `train_grpo.py`'s `select_columns`, splitting reasoning on `<channel|>` token IDs instead of stripping special tokens, `gemma-trainer` decoder-only LoRA scoping, and training Turn-1 + Turn-2 self-review jointly on `mszarski/design-edits-v14-rl-gemma`) cured every regression:
-- **Screen-disjoint RL `heldout` (`101` prompts, `k=4`):** rose from **`0.641`** (clean base) → **`0.683`** (`+4.2` pts at `ck20`, `lr=1e-5`) → **`0.720`** (`+7.9` pts, `95%` CI `[+0.020, +0.141]` at `ck30`, `lr=4e-5`), with zero reasoning compression (`360.5 → 372.5` single-pass / `513 → 557` review words).
-- **Untouched `eval_v3` `test` (`88` items, checks + `4px` Chromium geometry):** **`v14.1 ck20 + 1 review`** (`mszarski/design-edit-grpo-gemma-v14-1/adapter`, chosen strictly on `dev`) reaches **`0.886` (`pass_geo = 0.864`, `0` empty, `new_lint` cut `2.8×` from `0.0966 → 0.0341`)** — **`+25.0` points above `v13` (`0.636`)**, **`+12.5` points above single-pass plain Gemma (`0.761`)**, **`+7.9` points above `Qwen 3.8 27B + review` (`0.807`)**, and **`+1.1` points (`[−0.034, +0.057]`) above `plain Gemma + review` (`0.875`)**.
-- **Untouched `eval_v2.2` `test` (`200` items):** **`v14.1 ck20 + 1 review`** scores **`0.955` (`pass_geo = 0.945`, `structure = 1.000`, `consistency = 1.000`, `direct = 0.980`)**, matching `v13`'s `0.955` ceiling without losing large-screen reasoning.
-- **Single-GPU Unsloth 4-bit QLoRA (`--unsloth`):** verified end-to-end on `google/gemma-4-31B-it` (`0.78%` trainable decoder params on `1× H200`).
+**Update (`v15` Gemma 4 31B Vision GRPO & `v16` Local-Runnable `19.5 GB` Caveling-2-Mini Vision GRPO — see [`NEXT_STEPS.md`](NEXT_STEPS.md) and [`PIPELINE.md`](PIPELINE.md)):**
+Eliminating `100%` of external `openai/gpt-oss-120b` LLM judge calls (`strip_redundant_judge_checks`), adding contrastive Turn-2 `review_revert` decoys + `--keep-out-penalty 0.25`, and training multimodal `BEFORE | AFTER` `#id`-badged visual self-review GRPO produced two complementary checkpoints:
+- **`v15` Cloud `62 GB` BF16 (`google/gemma-4-31B-it` + `checkpoint-10` + `--review-image-structural`):**
+  - **Untouched `eval_v3` `test` (`n=88`):** **`pass_geo = 0.875` (`77/88`)**, `criteria = 0.947`, **`0/176` (`0.000`) layout defects across all of `eval_v3`** (`full n=176 pass_geo = 0.903`, `dev = 0.932`), and **`0.944` `dev` / `0.940` `test` (`0.935` `pass_geo`)** on `eval_v2.2`.
+- **`v16` Local-Runnable `19.53 GB` Native NVFP4+MXFP8 ([`mszarski/design-edit-caveling-v16`](https://huggingface.co/mszarski/design-edit-caveling-v16), post-trained from `caveman-so/caveling-2-mini`):**
+  - **100% Local Runnability Preserved (`18.24 GiB` VRAM in `vLLM`):** `INKLING_ATTN_REGEX` + `merge_inkling_native_safetensors()` (`design_edit/lora.py`, `scripts/export_caveling_native.py`) update only the `168` native BF16 decoder attention projections while keeping all `1,130` NVFP4/MXFP8 expert, router, vision, `mtp.safetensors`, and `tiktoken/tokenizer.model` tensors byte-identical (`~3.2B` active params/loop on `24 GB` GPUs, `32 GB+` Apple Silicon `MLX`, or `llama.cpp` GGUF).
+  - **New All-Time Record on Untouched `eval_v2.2` `test` (`n=200`):** **`det_pass = 0.965`, `pass_geo = 0.955`, `criteria = 0.974`** (`state = 1.000`, `direct = 0.980`, `structure = 0.970`; `full n=398`: `det_pass = 0.950`, `pass_geo = 0.945`) — **beating `v15` Gemma 4 31B (`0.940` / `0.935`) at `< 1/3` the memory footprint**.
+  - **Screen-disjoint `heldout` & `eval_v3` (`n=176`):** `heldout` (`k=4`) rises `0.679 → 0.732` (`+5.3` pts; `0.780` after Stage-1 SFT); `eval_v3` achieves **`0/176` layout defects**, `dev pass_geo = 0.852` (`+2.3` pts over `caveling_visdiff` / `+9.1` pts over `base_r2`), `test pass_geo = 0.761` (`+3.4` pts over `base_r2`, **`v3_multi_step = 1.000` (`16/16`) on `test` / `0.943` overall**), and **rescues `9/17` (`52.9%`) of `v15`'s misses across `eval_v3` (`168/176 = 0.955` combined coverage)**.
+  - **Turn-2 Incremental Delta Composition (`design_edit/revise.py:resolve_revision`):** Composing `diff(before, apply_patch(after1, p2))` when Turn-2 visual review targets `#id` badges inserted in Turn 1 cut `eval_v3` `test` invalid patches from `7 → 1` (`-86%`).
 
 ### What we learned
 1. **Data drives most of the gains.** The large jumps came from realistic design-system examples, broader edit types
    and the model's own correct reasoning. Optimization adds a few points on top.
 2. **Don't train the reasoning away.** No-think SFT disabled Gemma's thinking mode. Rejection-sampled reasoning SFT kept
    it and generalized better to unseen requests.
-3. **RL works with an effect-based reward and prompts the model sometimes solves.** It added 4–8 points in round 12.
+3. **RL works with an effect-based reward and prompts the model sometimes solves.** It added 4–8 points across Gemma 4 31B (`v14.1`–`v15`) and Caveling-2-Mini (`v16`).
    Text-match rewards and loose judges caused over-editing or gains that didn't transfer. RL can't teach prompts the
-   model never solves, and re-picking prompts or a longer token budget doesn't change that (round 12c).
-4. **Audit the eval before believing a ceiling, then audit it again.** Eval v2.1 removed AND-ed alternatives, ids of
-   new nodes and invented exact values. But its checks were stale and its criteria were still unfair on about half
-   the remaining failures. A blind re-review (v2.2) showed the RL models were already about 0.96 and ahead of Qwen.
-   What looked like a plateau at 0.84 was mostly grading noise.
-5. **The remaining errors are systematic.** Voting over 8 samples gains nothing. Rationalized traces (the reference
-   as a hidden hint) lift the targeted goal requests by 2 points but not the total.
-6. **The recipe transfers across models.** Qwen 27B and Gemma 31B end at about the same level.
-7. **Operational:**
-   * Verify every HF Job gets past model loading.
-   * Skip the PEFT model card when uploading adapters.
-   * Compare models item by item. Most differences at this level are within ±2–4 points.
+   model never solves without targeted curriculum or hints.
+4. **Match Turn-2 visual review to the vision encoder's grounding strength.** Gemma 4 31B (`5.9%` ScreenSpot Pro) needed `--review-image-structural` gating so PNGs wouldn't perturb pure `set` token audits, whereas Caveling-2-Mini (`76.5%` ScreenSpot Pro) gained `+12.5` pts zero-shot and hit `1.000` `test` `multi_step` with always-on `--review-image`.
+5. **Preserve native mixed-precision MoE layouts during LoRA + online RL.** Scoping LoRA to Caveling's `168` BF16 attention projections (`merge_inkling_native_safetensors` + in-place `vLLM` BF16 reload) retained the `19.5 GB` NVFP4+MXFP8 footprint and local runnability with zero quantization loss.
+6. **Operational:**
+   * Verify every HF Job gets past model loading (`patch_inkling_chunked_attention` prevents `O(Q * K)` FP32/INT64 attention spikes).
+   * Lock a single checkpoint strictly on `heldout` + `dev` before running `--split test` once (`beta=0.0` multimodal GRPO consistently peaks around Step 10 before Step-20 drift).
+   * Compare base models only on unbiased `eval_v3` / `eval_v2.2`, never on another model's `sometimes-solved` `heldout` slice.
 
 ### Next steps, in priority order (see [`NEXT_STEPS.md`](NEXT_STEPS.md))
-*(Completed in `v14`–`v14.1`: built blind-reviewed `eval_v3` + `4px` Chromium geometry, fixed design-system `rewards.lint` & column forwarding, re-gated training checks under `v2.2`/`v3` conventions, raised token caps with `--mask-truncated`, and trained two-turn self-review GRPO on `Gemma 4 31B` without reasoning compression — reaching **`0.886`** on `eval_v3` `test` and **`0.955`** on `eval_v2.2` `test`.)*
+1. **Close Caveling's `v3_system_audit` & `v3_pattern_copy` gap via targeted hard items (`scripts/write_hard_items.py`):** Caveling-2-Mini already beats 31B Gemma on `eval_v2.2` (`0.955` vs. `0.935`) and `v3_multi_step` (`1.000` vs. `0.812`), trailing only on component-vs-body `system_audit` (`0.222` vs. `0.889`) and exemplar `pattern_copy` (`0.444` vs. `0.667`).
+2. **Verifier-routed `v16` (`19.5 GB`) → `v15` (`62 GB`) cascade & cross-model distillation:** Serve fast `19.5 GB` `mszarski/design-edit-caveling-v16` first and escalate/distill `system_audit` + `pattern_copy` traces (`168/176 = 0.955` combined `eval_v3` coverage).
+3. **Two-Turn → Single-Pass Self-Distillation:** Fold verified `(Turn-1 prompt → Turn-2 composed patch)` pairs into 1-pass inference for sub-second local UI editing.
+4. **Expand benchmark power & real-design transfer:** Grow `eval_v3` `test` from `88` to `250+` blind-reviewed items, build a Figma REST API / DOM → DSL importer for `150–400`-node real trees, and add a held-out human-written request split.
+- **Not worth repeating:** more RL steps past Step 10–15 at `beta=0.0` on saturated pools, best-of-`N` majority voting, selection-biased cross-model `heldout` comparisons, or dequantizing NVFP4/MXFP8 MoEs into `53 GB` BF16 checkpoints.
 
-1. **Capture `ck30`'s `+7.9` pt RL gain without Turn-2 `keep_out` over-editing:** raise `--uncovered-penalty` (`0.08–0.10`, or higher on Turn-2 rows) in `scripts/train_grpo.py` and add decoy-preservation Turn-2 review pairs in `scripts/build_v14_rl.py` so `lr=3e-5`–`4e-5` keeps its sweep gain without modifying untouched siblings.
-2. **Break the `0/8` never-solved ceiling (`multi_step`, `structure`, `system_audit`):** author contrastive hard items (`scripts/write_hard_items.py`) targeting component-spec vs. body type scale, flex/pixel width arithmetic, and dependent counter propagation, plus clean `--hint` guided traces strictly on `v3`-gated `0/8` items.
-3. **Cut serving latency & cost 3–5×:** post-train `google/gemma-4-26B-A4B-it` (4B active MoE via `design_edit/lora.py`'s 3D expert LoRA) with median-trace SFT → two-turn GRPO, and self-distill 2-turn verified edits into single-pass inference (`0.773 → 0.886` gap).
-4. **Train multimodal visual review jointly in two-turn RL:** pass rendered before/after crops (`design_edit/render.py`) in Turn-2 GRPO so the policy captures the `+12` pt `multi_step` visual lift without over-editing `system_audit` and `structure`.
-5. **Expand benchmark power & real-design transfer:** grow `eval_v3` `test` from `88` to `250+` blind-reviewed items, build a Figma REST API / DOM → DSL importer for `150–400`-node real trees, and add a held-out human-written request split.
-- **Not worth repeating:** more RL steps on saturated prompt pools, best-of-`N` majority voting, selection-biased cross-model `heldout` comparisons, or same-family writer + judge vetting.

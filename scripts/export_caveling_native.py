@@ -31,8 +31,20 @@ Standalone **19.53 GB native NVFP4 + MXFP8** multimodal UI design-editing model 
 
 ## Key Properties & Local Runnability
 
-- **Zero weight bloat (`19.53 GB` safetensors, `17.64 GiB` VRAM in `vLLM`):** Only the `168` native BF16 decoder attention projections (`24` layers × `7` projections) were updated via LoRA (`r=32, alpha=64`) and merged back in FP32→BF16 using `merge_inkling_native_safetensors()`. All `1,130` NVFP4/MXFP8 routed expert, router, loop-controller, vision encoder, and `mtp.safetensors` tensors remain **bit-for-bit identical** to `{base}`.
+- **Zero weight bloat (`19.53 GB` safetensors, `18.24 GiB` VRAM in `vLLM`):** Only the `168` native BF16 decoder attention projections (`24` layers × `7` projections) were updated via LoRA (`r=32, alpha=64`) and merged back in FP32→BF16 using `merge_inkling_native_safetensors()`. All `1,130` NVFP4/MXFP8 routed expert, router, loop-controller, vision encoder, `mtp.safetensors`, and `tiktoken/tokenizer.model` files remain **bit-for-bit identical** to `{base}`.
 - **100% Zero-Judge Verifiable RL:** Trained on screen-disjoint two-turn (`first`, `review_repair`, `review_confirm`, `review_revert`) episodes with side-by-side `BEFORE | AFTER` `#id`-badged diff PNGs, deterministic DSL + design-system checks, and `4px` headless-Chromium geometry checks (`0` external LLM judge calls).
+
+## Benchmark Results (`--revise-rounds 1 --review-image --review-geometry`)
+
+| Benchmark | Split (`n`) | `caveling_base` (0-shot) | **`{repo_id}`** | `v15` Gemma 4 31B (`62 GB` BF16) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`eval_v2.2`** | `dev` (`198`) `pass_geo` | `0.919` (`0` geo) | **`0.934` (`0` geo)** | **0.944** (`0` geo) |
+| **`eval_v2.2`** | **`test` (`200`) `det_pass` / `pass_geo`** | `0.950` / `0.940` | **`0.965` / `0.955`** | `0.940` / `0.935` |
+| **`eval_v2.2`** | **Full (`398`) `det_pass` / `pass_geo`** | `0.935` / `0.930` | **`0.950` / `0.945`** | `0.942` / `0.940` |
+| **`eval_v3`** | `dev` (`88`) `pass_geo` | `0.830` (`0` geo) | **`0.852` (`0` geo)** | **0.932** (`0` geo) |
+| **`eval_v3`** | **`test` (`88`) `pass_geo` (`v3_multi_step`)** | `0.750` (`0.875`) | **`0.761` (`1.000`)** | **0.875** (`0.812`) |
+| **`eval_v3`** | **Full (`176`) `pass_geo` (`geo_issue`)** | `0.790` (`0/176`) | **`0.807` (`0/176`)** | **0.903** (`0/176`) |
+| **RL `heldout`** | `k=4`, `T=1.0` (`109` prompts) | `0.679 ± 0.056` | **`0.732 ± 0.052`** | — |
 
 ## Running Locally
 
