@@ -200,6 +200,8 @@ def main() -> None:
     import time
     import urllib.request
 
+    from design_edit.lora import is_inkling
+
     if args.reward == "visual" or args.geometry:
         subprocess.run([sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"], check=True)
     server = None
@@ -209,7 +211,7 @@ def main() -> None:
                      "--max-model-len", str(args.max_model_len), "--gpu-memory-utilization", "0.9"]
         if args.vision:
             serve_cmd += ["--limit-mm-per-prompt", '{"image": 2}']
-            if not Path(args.model).is_dir():
+            if not Path(args.model).is_dir() and not is_inkling(base_model):
                 serve_cmd += ["--mm-processor-kwargs", json.dumps({"max_soft_tokens": args.max_soft_tokens})]
         server = subprocess.Popen(serve_cmd, env=env)
         os.environ["CUDA_VISIBLE_DEVICES"] = "0"  # trainer sees only GPU 0 (set before torch initializes CUDA)
@@ -524,7 +526,10 @@ def main() -> None:
         return out
 
     optim_name = args.optim or ("adamw_bnb_8bit" if importlib.util.find_spec("bitsandbytes") else "adamw_torch")
-    tkw = {"enable_thinking": thinking_on}
+    if is_inkling(base_model):
+        tkw = {"reasoning_effort": "none" if args.no_think else "xhigh"}
+    else:
+        tkw = {"enable_thinking": thinking_on}
     if args.template_kwargs:
         tkw.update(json.loads(args.template_kwargs))
 
@@ -586,14 +591,17 @@ def main() -> None:
         def _drop_empty_pixels(_mod, f_args, f_kwargs):
             pv = f_kwargs.get("pixel_values")
             if isinstance(pv, torch.Tensor) and pv.shape[0] == 0:
-                return f_args, {**f_kwargs, "pixel_values": None, "image_position_ids": None}
+                return f_args, {**f_kwargs, "pixel_values": None, "image_position_ids": None, "image_grid_thw": None}
             return None
 
         for root_m in (trainer.model, getattr(trainer, "ref_model", None)):
             if root_m is None:
                 continue
             for sub_m in root_m.modules():
-                if sub_m.__class__.__name__ in ("Gemma4ForConditionalGeneration", "Gemma4Model"):
+                if sub_m.__class__.__name__ in (
+                    "Gemma4ForConditionalGeneration", "Gemma4Model",
+                    "Inkling2LoopForConditionalGeneration", "Inkling2LoopModel",
+                ):
                     sub_m.register_forward_pre_hook(_drop_empty_pixels, with_kwargs=True)
     trainer.train()
     if args.adapter_only:

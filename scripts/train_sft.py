@@ -78,7 +78,7 @@ def format_structured_reasoning(row: dict, template_kwargs: dict) -> dict:
             out["chat_template_kwargs"] = template_kwargs
         return out
     text = msg.get("content", "")
-    if "<channel|>" in text or "</think>" in text:
+    if "<channel|>" in text or "</think>" in text or "<|content_text|>" in text:
         thought, answer = split_reasoning(text)
         new_msg = {"role": "assistant", "reasoning_content": thought, "content": answer}
     else:
@@ -92,8 +92,8 @@ def format_structured_reasoning(row: dict, template_kwargs: dict) -> dict:
 def render_as_inference(tok, prompt: list, completion: list, template_kwargs: dict) -> dict:
     """String prompt/completion whose prompt is the exact generation prompt used at inference.
 
-    Handles both Gemma 4 (``<|channel>thought...<channel|>``) and Qwen (``<think>...</think>`` where ``<think>`` may
-    already be opened at the end of ``gen``)."""
+    Handles Gemma 4 (``<|channel>thought...<channel|>``), Qwen (``<think>...</think>``), and Inkling-2 / Caveling-2
+    (``<|message_model|><|content_thinking|>...<|end_message|><|message_model|><|content_text|>...``)."""
     from design_edit.schema import split_reasoning
 
     msg = completion[0]
@@ -101,7 +101,7 @@ def render_as_inference(tok, prompt: list, completion: list, template_kwargs: di
     gen = tok.apply_chat_template(prompt, tokenize=False, add_generation_prompt=True, **template_kwargs)
     if "reasoning_content" in msg:
         thought, answer = msg["reasoning_content"], raw
-    elif "<channel|>" in raw or "</think>" in raw:
+    elif "<channel|>" in raw or "</think>" in raw or "<|content_text|>" in raw:
         thought, answer = split_reasoning(raw)
     else:
         thought, answer = "", raw
@@ -116,11 +116,18 @@ def render_as_inference(tok, prompt: list, completion: list, template_kwargs: di
         if "<channel|>" in raw or "<|turn>" in gen:
             comp_str = (f"{thought}<channel|>{answer}" if gen.endswith("thought\n")
                         else f"<|channel>thought\n{thought}<channel|>{answer}")
+        elif "<|content_text|>" in raw or "<|content_model_end_sampling|>" in end:
+            prefix = "" if gen.endswith("<|message_model|>") else "<|message_model|>"
+            comp_str = f"{prefix}<|content_thinking|>{thought}<|end_message|><|message_model|><|content_text|>{answer}"
         else:
             comp_str = (f"{thought}\n</think>\n{answer}" if gen.rstrip().endswith("<think>")
                         else f"<think>\n{thought}\n</think>\n{answer}")
     else:
-        comp_str = answer
+        if "<|content_model_end_sampling|>" in end and not gen.endswith("<|content_text|>"):
+            prefix = "" if gen.endswith("<|message_model|>") else "<|message_model|>"
+            comp_str = f"{prefix}<|content_text|>{answer}"
+        else:
+            comp_str = answer
 
     adds_bos = tok.bos_token_id is not None and tok(text="a")["input_ids"][:1] == [tok.bos_token_id]
     if adds_bos and tok.bos_token and gen.startswith(tok.bos_token):
@@ -190,7 +197,7 @@ def main() -> None:
     from trl import SFTConfig, SFTTrainer
 
     from design_edit.evaluate import evaluate, format_report
-    from design_edit.lora import build_bnb_config, build_peft_config, load_unsloth_model, stop_token_ids
+    from design_edit.lora import build_bnb_config, build_peft_config, is_inkling, load_unsloth_model, stop_token_ids
 
     if Path(args.dataset).is_dir():
         ds = load_dataset("json", data_files={s: str(Path(args.dataset) / f"{s}.jsonl") for s in ("train", "test")
@@ -204,7 +211,10 @@ def main() -> None:
         train = train.select(range(min(args.max_train, len(train))))
     train = train.select_columns(["prompt", "completion"])
 
-    template_kwargs = {"enable_thinking": not args.no_think}
+    if is_inkling(args.model):
+        template_kwargs = {"reasoning_effort": "none" if args.no_think else "xhigh"}
+    else:
+        template_kwargs = {"enable_thinking": not args.no_think}
     if args.template_kwargs:
         template_kwargs.update(json.loads(args.template_kwargs))
 
