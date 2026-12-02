@@ -495,8 +495,9 @@ python3 /tmp/repo/code/scripts/train_grpo.py \\
                 save()
                 print("Launched direct_ck20 evals!", flush=True)
 
-        # Check Fast Direct GRPO checkpoints (fast_ck10, fast_ck20) if launched
+        # Check Fast Direct GRPO checkpoints (fast_ck5, fast_ck10, fast_ck15, fast_ck20) if launched
         st_fast = inspect_stage(state["grpo_fast_job"]) if state.get("grpo_fast_job") else "NONE"
+        print(f"  grpo_fast={st_fast}", flush=True)
         if state.get("grpo_fast_job"):
             f_out = state["grpo_fast_out_repo"]
             f_ckpt = f"{f_out}-ckpt"
@@ -504,14 +505,16 @@ python3 /tmp/repo/code/scripts/train_grpo.py \\
                 ffiles = set(api.list_repo_files(f_ckpt))
             except Exception:  # noqa: BLE001
                 ffiles = set()
-            if "checkpoint-10/adapter_model.safetensors" in ffiles and "fast_ck10" not in state["grpo_ck_evals"]:
-                state["grpo_ck_evals"]["fast_ck10"] = launch_eval_suite(
-                    prefix="v16_caveling_fast_ck10", model=args.model, adapter=f"{f_ckpt}/checkpoint-10",
-                    rl_ds=args.rl_ds_repo, ev3_repo=args.ev3_repo, ev2_repo=args.ev2_repo,
-                    temperature=args.eval_temp,
-                )
-                save()
-                print("Launched fast_ck10 evals!", flush=True)
+            for step_n in (5, 10, 15):
+                ck_key = f"fast_ck{step_n}"
+                if f"checkpoint-{step_n}/adapter_model.safetensors" in ffiles and ck_key not in state["grpo_ck_evals"]:
+                    state["grpo_ck_evals"][ck_key] = launch_eval_suite(
+                        prefix=f"v16_caveling_{ck_key}", model=args.model, adapter=f"{f_ckpt}/checkpoint-{step_n}",
+                        rl_ds=args.rl_ds_repo, ev3_repo=args.ev3_repo, ev2_repo=args.ev2_repo,
+                        temperature=args.eval_temp,
+                    )
+                    save()
+                    print(f"Launched {ck_key} evals!", flush=True)
             if st_fast == "COMPLETED" and "fast_ck20" not in state["grpo_ck_evals"]:
                 state["grpo_ck_evals"]["fast_ck20"] = launch_eval_suite(
                     prefix="v16_caveling_fast_ck20", model=args.model, adapter=f"{f_out}/adapter",
