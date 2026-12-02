@@ -157,6 +157,8 @@ def main() -> None:
                     help="gradient accumulation steps (batch_size=8, grad_accum=16, num_generations=8 => 16 prompts/step)")
     ap.add_argument("--max-steps", type=int, default=-1)
     ap.add_argument("--logging-steps", type=int, default=5)
+    ap.add_argument("--max-image-width", type=int, default=0,
+                    help="downscale input PIL images wider than N px (0 = keep full resolution)")
     ap.add_argument("--vllm", action="store_true", help="use vLLM (colocate) for fast rollouts")
     ap.add_argument("--seed", type=int, default=1, help="dataset shuffle seed")
     ap.add_argument("--skip-prompts", type=int, default=0, help="skip first N shuffled prompts for continuation runs")
@@ -326,9 +328,30 @@ def main() -> None:
     train = train.select_columns(keep_cols)
     use_vision = args.vision or ("images" in train.column_names) or ("image" in train.column_names)
     if use_vision:
+        from PIL import Image
         from trl.trainer.utils import remove_none_values
 
-        train = train.with_transform(remove_none_values)
+        max_w = args.max_image_width
+
+        def _cap_img(im):
+            if max_w > 0 and isinstance(im, Image.Image) and im.width > max_w:
+                new_h = max(1, round(im.height * (max_w / im.width)))
+                return im.resize((max_w, new_h), Image.Resampling.LANCZOS)
+            return im
+
+        def _mm_transform(batch):
+            batch = remove_none_values(batch)
+            if max_w > 0:
+                if "images" in batch and isinstance(batch["images"], list):
+                    batch["images"] = [
+                        [_cap_img(x) for x in row] if isinstance(row, list) else _cap_img(row)
+                        for row in batch["images"]
+                    ]
+                if "image" in batch and isinstance(batch["image"], list):
+                    batch["image"] = [_cap_img(x) for x in batch["image"]]
+            return batch
+
+        train = train.with_transform(_mm_transform)
 
     unsloth_proc = None
     peft_cfg = None

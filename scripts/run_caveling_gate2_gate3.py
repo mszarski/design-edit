@@ -449,7 +449,7 @@ python3 /tmp/repo/code/scripts/eval_model.py \\
                     j_grpo = launch_docker_job(
                         name="caveling-v16-grpo-sft-vis",
                         flavor="rtx-pro-6000x2",
-                        timeout="5h",
+                        timeout="6h",
                         inner_bash=f"""set -euo pipefail
 uv pip install --system -q -U "trl>=1.17.1" "peft>=0.20" "datasets>=3.0" "accelerate>=1.0" trackio bitsandbytes "kernels>=0.19.1,<0.20" playwright
 python3 -c 'from huggingface_hub import snapshot_download; snapshot_download("{args.rl_vis_ds_repo}", repo_type="dataset", allow_patterns=["code/**"], local_dir="/tmp/repo")'
@@ -457,12 +457,12 @@ python3 /tmp/repo/code/scripts/train_grpo.py \\
   --dataset {args.rl_vis_ds_repo} \\
   --model {args.model} --sft-adapter {args.sft_out_repo}/adapter \\
   --output {args.grpo_out_repo} \\
-  --vllm-server --vision --reward checks --geometry \\
+  --vllm-server --vision --max-image-width 1440 --reward checks --geometry \\
   --uncovered-penalty 0.10 --keep-out-penalty 0.25 \\
-  --lr 2e-5 --beta 0.01 --lora-r 32 \\
+  --lr 2e-5 --beta 0.0 --lora-r 32 \\
   --num-generations 8 --batch-size 1 --grad-accum 32 \\
   --max-completion-length 5120 --max-model-len 14336 \\
-  --max-steps 20 --save-steps 10 --logging-steps 2 \\
+  --max-steps 20 --save-steps 5 --logging-steps 2 \\
   --adapter-only --report-to none
 """,
                     )
@@ -495,6 +495,32 @@ python3 /tmp/repo/code/scripts/train_grpo.py \\
                 save()
                 print("Launched direct_ck20 evals!", flush=True)
 
+        # Check Fast Direct GRPO checkpoints (fast_ck10, fast_ck20) if launched
+        st_fast = inspect_stage(state["grpo_fast_job"]) if state.get("grpo_fast_job") else "NONE"
+        if state.get("grpo_fast_job"):
+            f_out = state["grpo_fast_out_repo"]
+            f_ckpt = f"{f_out}-ckpt"
+            try:
+                ffiles = set(api.list_repo_files(f_ckpt))
+            except Exception:  # noqa: BLE001
+                ffiles = set()
+            if "checkpoint-10/adapter_model.safetensors" in ffiles and "fast_ck10" not in state["grpo_ck_evals"]:
+                state["grpo_ck_evals"]["fast_ck10"] = launch_eval_suite(
+                    prefix="v16_caveling_fast_ck10", model=args.model, adapter=f"{f_ckpt}/checkpoint-10",
+                    rl_ds=args.rl_ds_repo, ev3_repo=args.ev3_repo, ev2_repo=args.ev2_repo,
+                    temperature=args.eval_temp,
+                )
+                save()
+                print("Launched fast_ck10 evals!", flush=True)
+            if st_fast == "COMPLETED" and "fast_ck20" not in state["grpo_ck_evals"]:
+                state["grpo_ck_evals"]["fast_ck20"] = launch_eval_suite(
+                    prefix="v16_caveling_fast_ck20", model=args.model, adapter=f"{f_out}/adapter",
+                    rl_ds=args.rl_ds_repo, ev3_repo=args.ev3_repo, ev2_repo=args.ev2_repo,
+                    temperature=args.eval_temp,
+                )
+                save()
+                print("Launched fast_ck20 evals!", flush=True)
+
         # Check SFT->GRPO checkpoints (sft_ck10, sft_ck20) if launched
         if state.get("grpo_job"):
             s_ckpt = f"{args.grpo_out_repo}-ckpt"
@@ -524,8 +550,9 @@ python3 /tmp/repo/code/scripts/train_grpo.py \\
         all_ck_done = all(_grade_suite_if_ready(k, v) for k, v in state["grpo_ck_evals"].items())
         sft_done = state.get("sft_graded", False) or st_sft in ("ERROR", "CANCELED")
         dir_done = (not state.get("grpo_direct_job")) or st_dir in ("COMPLETED", "ERROR", "CANCELED")
+        fast_done = (not state.get("grpo_fast_job")) or st_fast in ("COMPLETED", "ERROR", "CANCELED")
         sgrpo_done = (not state.get("grpo_job")) or st_sgrpo in ("COMPLETED", "ERROR", "CANCELED")
-        if sft_done and dir_done and sgrpo_done and all_ck_done:
+        if sft_done and dir_done and fast_done and sgrpo_done and all_ck_done:
             print("All Gate 2 & Gate 3 training + dev evals completed!", flush=True)
             break
         time.sleep(30)
