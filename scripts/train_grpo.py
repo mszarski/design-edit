@@ -207,6 +207,7 @@ def main() -> None:
     server = None
     if args.vllm_server:
         env = dict(os.environ, CUDA_VISIBLE_DEVICES="1", VLLM_USE_FLASHINFER_SAMPLER="0")
+        env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
         serve_cmd = ["trl", "vllm-serve", "--model", args.model, "--tensor-parallel-size", "1",
                      "--max-model-len", str(args.max_model_len), "--gpu-memory-utilization", "0.9"]
         if args.vision:
@@ -587,6 +588,19 @@ def main() -> None:
         args=config,
         peft_config=peft_cfg,
     )
+    if is_inkling(base_model) and getattr(trainer, "vllm_generation", None) is not None:
+        from design_edit.lora import _inkling_safetensor_key
+
+        _orig_iter_named = trainer.vllm_generation._iter_named_params
+
+        def _inkling_iter_named_params():
+            for name, weight in _orig_iter_named():
+                if name.endswith(".weight"):
+                    native_name = _inkling_safetensor_key(name.removesuffix(".weight"))
+                    if native_name is not None:
+                        yield native_name, weight
+
+        trainer.vllm_generation._iter_named_params = _inkling_iter_named_params
     if use_vision:
         def _drop_empty_pixels(_mod, f_args, f_kwargs):
             pv = f_kwargs.get("pixel_values")
