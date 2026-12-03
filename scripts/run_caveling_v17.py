@@ -202,60 +202,82 @@ def build_v17_datasets(
         print(f"Pushed v17 SFT: {len(sft_all)} rows (focus={len(focus_sft)}) -> {sft_repo}", flush=True)
         print("  SFT kinds:", Counter(r["kind"] for r in sft_all), flush=True)
 
-    # 2. Build Multimodal & Text RL datasets in a SINGLE Chromium pass (preserving exact v16 109-row heldout split)
+    # 2. Build & rebalance text RL rows first (~2s), then render Chromium diff PNGs ONLY for kept Turn-2 rows (~50s)
     unhint_traces = [json.loads(l) for l in open(review_traces_path) if l.strip()]
     hint_by_idx = {json.loads(l)["index"]: json.loads(l) for l in open(hint_traces_path) if l.strip()}
 
-    train_vis, _ = build_rl_splits(
+    train_txt_raw, _ = build_rl_splits(
         pool_rows, unhint_traces,
-        n_heldout=0, check_geometry=True, review_vision=True,
+        n_heldout=0, check_geometry=False, review_vision=False,
         confirm_share=0.30, revert_share=0.25, seed=seed,
     )
 
-    already_instr = {r["instruction"] for r in train_vis}
-    rescued_vis = []
-    with Renderer() as rend:
-        for tr in unhint_traces:
-            idx = tr["index"]
-            ex = dict(pool_rows[idx])
-            if ex["kind"] not in ("v3_system_audit", "v3_pattern_copy") or ex["instruction"] in already_instr:
-                continue
-            if idx not in hint_by_idx:
-                continue
-            ch_clean = strip_redundant_judge_checks(ex["checks"], ex.get("item_id", ""))
-            good_p = None
-            for hs in hint_by_idx[idx]["samples"]:
-                _, p_cand = split_reasoning(hs["text"], require_closed_think=True)
-                p_cand = p_cand.strip()
-                if p_cand and grade_checks(ex["before"], p_cand, ch_clean, ex["allowed"], ex.get("design_system"))["pass"]:
-                    good_p = p_cand
-                    break
-            if not good_p:
-                continue
-            base_row = {c: ex.get(c, "") for c in RL_COLS}
-            base_row["checks"] = ch_clean
-            base_row["turn"] = "first"
-            base_row["base_solve_rate"] = 0.0
-            rescued_vis.append({**base_row, "prompt": normalize_mm_prompt(ex["prompt"]), "images": []})
-
-            b_doc = parse(ex["before"])
-            over_p = synthesize_over_edit(b_doc, good_p, ex["allowed"], rng)
-            if over_p:
-                conv = ex["prompt"] + [
-                    {"role": "assistant", "content": strip_fences(over_p).strip()},
-                    {"role": "user", "content": review_message(ex["prompt"], over_p, renderer=rend)},
-                ]
-                conv_mm, imgs = _attach_vision_diff(conv, ex["before"], over_p, rend)
-                rescued_vis.append({**base_row, "prompt": conv_mm, "turn": "review_revert", "images": imgs})
-            if len(rescued_vis) >= 160:
+    already_instr = {r["instruction"] for r in train_txt_raw}
+    rescued_txt = []
+    for tr in unhint_traces:
+        idx = tr["index"]
+        ex = dict(pool_rows[idx])
+        if ex["kind"] not in ("v3_system_audit", "v3_pattern_copy") or ex["instruction"] in already_instr:
+            continue
+        if idx not in hint_by_idx:
+            continue
+        ch_clean = strip_redundant_judge_checks(ex["checks"], ex.get("item_id", ""))
+        good_p = None
+        for hs in hint_by_idx[idx]["samples"]:
+            _, p_cand = split_reasoning(hs["text"], require_closed_think=True)
+            p_cand = p_cand.strip()
+            if p_cand and grade_checks(ex["before"], p_cand, ch_clean, ex["allowed"], ex.get("design_system"))["pass"]:
+                good_p = p_cand
                 break
+        if not good_p:
+            continue
+        base_row = {c: ex.get(c, "") for c in RL_COLS}
+        base_row["checks"] = ch_clean
+        base_row["turn"] = "first"
+        base_row["base_solve_rate"] = 0.0
+        rescued_txt.append({**base_row, "prompt": ex["prompt"]})
 
-    foc = [r for r in (train_vis + rescued_vis) if r["kind"] in ("v3_system_audit", "v3_pattern_copy")]
-    oth = [r for r in train_vis if r["kind"] not in ("v3_system_audit", "v3_pattern_copy")]
+        b_doc = parse(ex["before"])
+        over_p = synthesize_over_edit(b_doc, good_p, ex["allowed"], rng)
+        if over_p:
+            conv = ex["prompt"] + [
+                {"role": "assistant", "content": strip_fences(over_p).strip()},
+                {"role": "user", "content": review_message(ex["prompt"], over_p, renderer=None)},
+            ]
+            rescued_txt.append({**base_row, "prompt": conv, "turn": "review_revert"})
+        if len(rescued_txt) >= 160:
+            break
+
+    foc = [r for r in (train_txt_raw + rescued_txt) if r["kind"] in ("v3_system_audit", "v3_pattern_copy")]
+    oth = [r for r in train_txt_raw if r["kind"] not in ("v3_system_audit", "v3_pattern_copy")]
     rng.shuffle(oth)
-    final_vis = foc + oth[: max(420, int(len(foc) * 1.45))]
-    rng.shuffle(final_vis)
-    final_txt = [{**{k: v for k, v in r.items() if k != "images"}, "prompt": _mm_to_text_prompt(r["prompt"])} for r in final_vis]
+    cand_txt = foc + oth[: max(420, int(len(foc) * 1.45))]
+    rng.shuffle(cand_txt)
+
+    final_txt, final_vis = [], []
+    with Renderer() as rend:
+        for r in cand_txt:
+            b_doc = parse(r["before"])
+            if r.get("after"):
+                try:
+                    if rend.new_issues(b_doc, parse(r["after"])):
+                        continue
+                except Exception:  # noqa: BLE001
+                    continue
+            if r["turn"] == "first":
+                final_txt.append(r)
+                final_vis.append({**r, "prompt": normalize_mm_prompt(r["prompt"]), "images": []})
+            else:
+                draft_patch = r["prompt"][-2]["content"]
+                p0 = r["prompt"][:-2]
+                conv_geo = p0 + [
+                    {"role": "assistant", "content": draft_patch},
+                    {"role": "user", "content": review_message(p0, draft_patch, renderer=rend)},
+                ]
+                r_geo = {**r, "prompt": conv_geo}
+                final_txt.append(r_geo)
+                conv_mm, imgs = _attach_vision_diff(conv_geo, r["before"], draft_patch, rend)
+                final_vis.append({**r_geo, "prompt": conv_mm, "images": imgs})
 
     held_raw = [json.loads(l) for l in open(heldout_jsonl) if l.strip()]
     held_txt = [{c: r.get(c, "") for c in RL_COLS} for r in held_raw]
@@ -277,7 +299,7 @@ def build_v17_datasets(
     )
     sync_code_to_dataset(rl_vis_repo)
     print(f"Pushed v17 RL Vision: {len(final_vis)} train ({Counter(r['kind'] for r in final_vis)}) / {len(held_vis)} heldout -> {rl_vis_repo}", flush=True)
-    return {"n_sft": n_sft, "n_rl_train": len(final_vis), "n_rescued": len(rescued_vis)}
+    return {"n_sft": n_sft, "n_rl_train": len(final_vis), "n_rescued": len(rescued_txt)}
 
 
 def main() -> None:
