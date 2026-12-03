@@ -276,6 +276,8 @@ def main() -> None:
     ap.add_argument("--items-per-screen", type=int, default=6)
     ap.add_argument("--target-approved", type=int, default=380)
     ap.add_argument("--seed-base", type=int, default=80_000)
+    ap.add_argument("--screen-prefix", default="v4s")
+    ap.add_argument("--merge-repos", default="", help="Comma-separated shard dataset repos to deterministically merge into --out/--push")
     ap.add_argument("--vllm", action="store_true", help="Run open-weight writer locally via batched vLLM (100% seed-pinned)")
     ap.add_argument("--writer", default="Qwen/Qwen3-32B")
     ap.add_argument("--reviewer", default="deepseek-ai/DeepSeek-V3.2")
@@ -300,6 +302,51 @@ def main() -> None:
     for sub in ("screens", "proposals", "approved", "rejected"):
         (work / sub).mkdir(parents=True, exist_ok=True)
 
+    if args.merge_repos:
+        from datasets import Dataset, DatasetDict
+        from huggingface_hub import HfApi, create_repo, snapshot_download
+
+        merged_rows: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for sh_repo in [x.strip() for x in args.merge_repos.split(",") if x.strip()]:
+            sh_dir = Path(snapshot_download(sh_repo, repo_type="dataset", token=tok))
+            sh_jsonl = sh_dir / "eval_v4.jsonl"
+            for line in sh_jsonl.read_text().splitlines():
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                if r["item_id"] not in seen_ids:
+                    seen_ids.add(r["item_id"])
+                    merged_rows.append(r)
+            sh_raw = sh_dir / "raw_work"
+            if sh_raw.is_dir():
+                for sub in ("screens", "proposals", "approved", "rejected"):
+                    src_sub = sh_raw / sub
+                    if src_sub.is_dir():
+                        for fp in src_sub.glob("*"):
+                            dst_fp = work / sub / fp.name
+                            if not dst_fp.exists():
+                                dst_fp.write_bytes(fp.read_bytes())
+
+        merged_rows.sort(key=lambda r: r["item_id"])
+        merged_rows = assign_splits_v4(merged_rows, test_share=0.72)
+        out_path = ROOT / args.out
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("".join(json.dumps(r) + "\n" for r in merged_rows))
+        split_cnt = Counter(r["split"] for r in merged_rows)
+        kind_test_cnt = Counter(r["kind"] for r in merged_rows if r["split"] == "test")
+        print(f"Merged eval_v4: {len(merged_rows)} total rows, splits={dict(split_cnt)}, test_kinds={dict(kind_test_cnt)} -> {out_path}", flush=True)
+        if args.push and merged_rows:
+            create_repo(args.push, repo_type="dataset", private=True, exist_ok=True, token=tok)
+            DatasetDict({"test": Dataset.from_list(merged_rows)}).push_to_hub(args.push, private=True, token=tok)
+            api = HfApi(token=tok)
+            for d in ("design_edit", "scripts", "eval_v3"):
+                api.upload_folder(repo_id=args.push, repo_type="dataset", folder_path=str(ROOT / d), path_in_repo=f"code/{d}", ignore_patterns=["__pycache__/*", "*.pyc"])
+            api.upload_file(path_or_fileobj=str(out_path), path_in_repo="eval_v4.jsonl", repo_id=args.push, repo_type="dataset")
+            api.upload_folder(repo_id=args.push, repo_type="dataset", folder_path=str(work), path_in_repo="raw_work")
+            print(f"Pushed merged {len(merged_rows)} rows + eval_v4.jsonl + code/ + raw_work/ -> {args.push}", flush=True)
+        return
+
     spec_text = (ROOT / "eval_v3" / "SPEC.md").read_text()
     conventions = (ROOT / "eval_v3" / "CONVENTIONS.md").read_text()
     screen_spec = (
@@ -310,11 +357,10 @@ def main() -> None:
 
     from design_edit.schema import split_reasoning
 
-    def _clean_writer_reply(raw: str) -> str:
-        _, ans = split_reasoning(raw or "")
-        return (ans or raw or "").strip()
+    def _clean_writer_reply(raw: str, *, require_closed: bool = False) -> str:
+        _, ans = split_reasoning(raw or "", require_closed_think=require_closed)
+        return (ans or ("" if require_closed else raw) or "").strip()
 
-    lock = threading.Lock()
     stats = {
         "screens_ok": 0,
         "screens_fail": 0,
@@ -369,19 +415,19 @@ def main() -> None:
         os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
         from vllm import LLM, SamplingParams
 
-        llm = LLM(model=args.writer, dtype="bfloat16", max_model_len=24576, gpu_memory_utilization=0.90)
+        llm = LLM(model=args.writer, dtype="bfloat16", max_model_len=28672, gpu_memory_utilization=0.90)
 
-        def batch_write(prompts: list[str], max_tokens: int, seed_val: int) -> list[str]:
+        def batch_write(prompts: list[str], max_tokens: int, seed_val: int, *, enable_thinking: bool = True) -> list[str]:
             if not prompts:
                 return []
             sp = SamplingParams(temperature=0.6, top_p=0.95, max_tokens=max_tokens, seed=seed_val)
             convs = [[{"role": "user", "content": p}] for p in prompts]
-            outs = llm.chat(convs, sp, chat_template_kwargs={"enable_thinking": True}, use_tqdm=True)
-            return [_clean_writer_reply(o.outputs[0].text) for o in outs]
+            outs = llm.chat(convs, sp, chat_template_kwargs={"enable_thinking": enable_thinking}, use_tqdm=True)
+            return [_clean_writer_reply(o.outputs[0].text, require_closed=enable_thinking) for o in outs]
     else:
 
-        def batch_write(prompts: list[str], max_tokens: int, seed_val: int) -> list[str]:
-            del seed_val
+        def batch_write(prompts: list[str], max_tokens: int, seed_val: int, *, enable_thinking: bool = True) -> list[str]:
+            del seed_val, enable_thinking
             if not prompts:
                 return []
 
@@ -393,17 +439,17 @@ def main() -> None:
                 return list(wp.map(_one, prompts))
 
     try:
-        wave = 32 if args.vllm else 16
+        wave = 28 if args.vllm else 16
         screen_docs: dict[int, tuple[str, Any, str]] = {}
         for s_start in range(0, args.n_screens, wave):
             if stats["approved"] >= args.target_approved:
                 break
             s_indices = list(range(s_start, min(args.n_screens, s_start + wave)))
 
-            # 1. Generate/load wave screens
+            # 1. Generate/load wave screens (non-thinking mode so full 45-110 node DSL never truncates)
             need_scr: list[tuple[int, str, str, Path]] = []
             for idx in s_indices:
-                sid = f"v4s{idx:03d}"
+                sid = f"{args.screen_prefix}{idx:03d}"
                 seed = args.seed_base + idx
                 ds = render_design_system(sample_design_system(seed))
                 sname = EVAL_V4_SCREENS[idx % len(EVAL_V4_SCREENS)]
@@ -421,14 +467,16 @@ def main() -> None:
             for scr_att in range(2):
                 if not need_scr:
                     break
-                scr_outs = batch_write([x[2] for x in need_scr], max_tokens=8192, seed_val=args.seed_base + s_start * 10 + scr_att)
+                scr_outs = batch_write(
+                    [x[2] for x in need_scr], max_tokens=6144, seed_val=args.seed_base + s_start * 10 + scr_att, enable_thinking=False
+                )
                 still_need: list[tuple[int, str, str, Path]] = []
                 for (idx, ds, p_scr, dsl_p), out_txt in zip(need_scr, scr_outs):
                     cand_dsl = strip_fences(out_txt).strip()
                     doc_cand, errs_s = validate_screen_doc(cand_dsl)
                     if not errs_s and doc_cand is not None:
                         dsl_p.write_text(cand_dsl + "\n")
-                        screen_docs[idx] = (f"v4s{idx:03d}", doc_cand, ds)
+                        screen_docs[idx] = (f"{args.screen_prefix}{idx:03d}", doc_cand, ds)
                         stats["screens_ok"] += 1
                     else:
                         fb = "\n\nRejected: " + "; ".join(errs_s[:4]) + ". Fix all issues and reply with DSL lines only."
@@ -437,7 +485,7 @@ def main() -> None:
             stats["screens_fail"] += len(need_scr)
             print(f"[eval_v4 screens {s_start}..{s_indices[-1]}] ok={stats['screens_ok']} fail={stats['screens_fail']}", flush=True)
 
-            # 2. Generate single-item proposals for all ready screens in this wave
+            # 2. Generate single-item proposals for all ready screens in this wave (16k budget so <think> + JSON fit cleanly)
             pending_items: list[dict[str, Any]] = []
             for idx in s_indices:
                 if idx not in screen_docs:
@@ -465,7 +513,7 @@ def main() -> None:
                         "extra_rules": extra_rules, "prompt": p_it, "it": None, "errs": ["uninitialized"],
                     })
 
-            init_outs = batch_write([x["prompt"] for x in pending_items], max_tokens=8192, seed_val=args.seed_base + 1000 + s_start)
+            init_outs = batch_write([x["prompt"] for x in pending_items], max_tokens=16384, seed_val=args.seed_base + 1000 + s_start)
             for slot, raw_txt in zip(pending_items, init_outs):
                 parsed = parse_json(raw_txt)
                 cand = parsed[0] if isinstance(parsed, list) and parsed else parsed
@@ -483,7 +531,7 @@ def main() -> None:
                     ) + "\n" + s["extra_rules"]
                     for s in to_rep
                 ]
-                rep_outs = batch_write(rep_prompts, max_tokens=8192, seed_val=args.seed_base + 2000 + s_start * 10 + rep_r)
+                rep_outs = batch_write(rep_prompts, max_tokens=16384, seed_val=args.seed_base + 2000 + s_start * 10 + rep_r)
                 for s, rtxt in zip(to_rep, rep_outs):
                     pr = parse_json(rtxt)
                     cr = pr[0] if isinstance(pr, list) and pr else pr
@@ -537,7 +585,7 @@ def main() -> None:
                     ) + "\n" + s["extra_rules"]
                     for s, reas in rej_slots
                 ]
-                fix_outs = batch_write(fix_prompts, max_tokens=8192, seed_val=args.seed_base + 5000 + s_start)
+                fix_outs = batch_write(fix_prompts, max_tokens=16384, seed_val=args.seed_base + 5000 + s_start)
                 re_review: list[dict[str, Any]] = []
                 orig_reas: dict[str, str] = {}
                 for (s, reas), ftxt in zip(rej_slots, fix_outs):
