@@ -496,7 +496,7 @@ python3 /tmp/repo/code/scripts/train_sft.py \\
 
     if not state.get("grpo_direct_job") or inspect_stage(state["grpo_direct_job"]) in ("ERROR", "CANCELED"):
         state["grpo_direct_job"] = launch_docker_job(
-            name="caveling-v17-grpo-direct", flavor="rtx-pro-6000x2", timeout="6h",
+            name="caveling-v17-grpo-direct", flavor="rtx-pro-6000x2", timeout="8h",
             inner_bash=f"""set -euo pipefail
 uv pip install --system -q -U "trl>=1.17.1" "peft>=0.20" "datasets>=3.0" "accelerate>=1.0" trackio bitsandbytes "kernels>=0.19.1,<0.20" playwright
 python3 -c 'from huggingface_hub import snapshot_download; snapshot_download("{args.rl_vis_ds_repo}", repo_type="dataset", allow_patterns=["code/**"], local_dir="/tmp/repo")'
@@ -566,7 +566,7 @@ python3 /tmp/repo/code/scripts/train_grpo.py \\
                 print("Launched v17_sft eval suite!", flush=True)
             if not state.get("grpo_sft_job"):
                 state["grpo_sft_job"] = launch_docker_job(
-                    name="caveling-v17-grpo-sft", flavor="rtx-pro-6000x2", timeout="6h",
+                    name="caveling-v17-grpo-sft", flavor="rtx-pro-6000x2", timeout="8h",
                     inner_bash=f"""set -euo pipefail
 uv pip install --system -q -U "trl>=1.17.1" "peft>=0.20" "datasets>=3.0" "accelerate>=1.0" trackio bitsandbytes "kernels>=0.19.1,<0.20" playwright
 python3 -c 'from huggingface_hub import snapshot_download; snapshot_download("{args.rl_vis_ds_repo}", repo_type="dataset", allow_patterns=["code/**"], local_dir="/tmp/repo")'
@@ -586,9 +586,39 @@ python3 /tmp/repo/code/scripts/train_grpo.py \\
                 save()
                 print("Launched v17 SFT->GRPO Multimodal:", state["grpo_sft_job"], flush=True)
 
+        def _snapshot_missing_ckpts(ckpt_repo: str, files_set: set[str]) -> set[str]:
+            from huggingface_hub import CommitOperationCopy
+
+            need = [n for n in (5, 10) if f"checkpoint-{n}/adapter_model.safetensors" not in files_set]
+            if not need:
+                return files_set
+            try:
+                commits = list(api.list_repo_commits(ckpt_repo))
+            except Exception:  # noqa: BLE001
+                return files_set
+            for n in need:
+                hit = next((c for c in commits if c.title.strip() == f"Training in progress, step {n}"), None)
+                if hit is not None:
+                    ops = [
+                        CommitOperationCopy(
+                            src_path_in_repo="adapter_config.json",
+                            path_in_repo=f"checkpoint-{n}/adapter_config.json",
+                            src_revision=hit.commit_id,
+                        ),
+                        CommitOperationCopy(
+                            src_path_in_repo="adapter_model.safetensors",
+                            path_in_repo=f"checkpoint-{n}/adapter_model.safetensors",
+                            src_revision=hit.commit_id,
+                        ),
+                    ]
+                    api.create_commit(repo_id=ckpt_repo, operations=ops, commit_message=f"Snapshot step {n} adapter into checkpoint-{n}/")
+                    files_set.add(f"checkpoint-{n}/adapter_model.safetensors")
+                    print(f"Snapshotted step {n} commit {hit.commit_id[:8]} -> {ckpt_repo}/checkpoint-{n}/", flush=True)
+            return files_set
+
         # Poll Direct GRPO checkpoints (5, 10, 15)
         try:
-            dfiles = set(api.list_repo_files(f"{args.grpo_direct_repo}-ckpt"))
+            dfiles = _snapshot_missing_ckpts(f"{args.grpo_direct_repo}-ckpt", set(api.list_repo_files(f"{args.grpo_direct_repo}-ckpt")))
         except Exception:  # noqa: BLE001
             dfiles = set()
         for step_n in (5, 10):
@@ -611,7 +641,7 @@ python3 /tmp/repo/code/scripts/train_grpo.py \\
         # Poll SFT->GRPO checkpoints (5, 10, 15)
         if state.get("grpo_sft_job"):
             try:
-                sfiles = set(api.list_repo_files(f"{args.grpo_sft_repo}-ckpt"))
+                sfiles = _snapshot_missing_ckpts(f"{args.grpo_sft_repo}-ckpt", set(api.list_repo_files(f"{args.grpo_sft_repo}-ckpt")))
             except Exception:  # noqa: BLE001
                 sfiles = set()
             for step_n in (5, 10):
