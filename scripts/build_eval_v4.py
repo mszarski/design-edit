@@ -135,9 +135,150 @@ Reply with a single JSON object only:
 {{"verdict": "APPROVE" or "REJECT", "reason": "<brief 1-sentence justification>"}}"""
 
 
+_PROP_ALIASES = {
+    "padding": "pad",
+    "width": "w",
+    "height": "h",
+    "bg": "fill",
+    "background": "fill",
+    "background_color": "fill",
+    "border": "stroke",
+    "border_color": "stroke",
+    "border_radius": "radius",
+    "corner_radius": "radius",
+    "rounded": "radius",
+    "font_size": "size",
+    "font_weight": "weight",
+    "text_color": "color",
+    "fg": "color",
+    "direction": "layout",
+}
+_TYPE_ALIASES = {
+    "frame": "frame", "box": "frame", "card": "frame", "row": "frame", "col": "frame",
+    "section": "frame", "header": "frame", "sidebar": "frame", "button": "frame", "div": "frame",
+    "text": "text", "label": "text", "span": "text", "p": "text", "h1": "text", "h2": "text", "h3": "text",
+    "rect": "rect", "icon": "rect", "dot": "rect", "divider": "rect", "line": "rect",
+    "image": "image", "img": "image", "avatar": "image",
+}
+_WEIGHT_MAP = {"thin": 300, "light": 300, "regular": 400, "normal": 400, "medium": 500, "semibold": 600, "bold": 700}
+
+
+def canonicalize_screen_dsl(raw_text: str) -> str:
+    """Canonicalize raw LLM-authored screen DSL lines (CSS synonyms, quoted hex/ints, indent jumps, sequential n1..nN IDs)."""
+    import re as _re
+    from design_edit.leak import ENUMS, KNOWN_PROPS
+    from design_edit.schema import _TOKEN_RE, format_value
+
+    out_lines: list[str] = []
+    # Stack of (raw_indent, out_depth, node_type)
+    stack: list[tuple[int, int, str]] = []
+    next_num = 1
+
+    for raw_line in strip_fences(raw_text).splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith(("#", "//", "```")):
+            continue
+        raw_indent = len(raw_line) - len(raw_line.lstrip(" \t").expandtabs(2))
+        s = raw_line.strip()
+        m_head = _re.match(r"^([A-Za-z_]\w*)(?:#[A-Za-z0-9_-]+)?\b(.*)$", s)
+        if not m_head:
+            continue
+        raw_type, rest = m_head.group(1).lower(), m_head.group(2)
+        ntype = _TYPE_ALIASES.get(raw_type)
+        if ntype is None:
+            continue
+
+        if not stack:
+            if ntype != "frame":
+                ntype = "frame"
+            out_depth = 0
+            stack = [(raw_indent, 0, ntype)]
+        else:
+            while len(stack) > 1 and stack[-1][0] >= raw_indent:
+                stack.pop()
+            # Non-frame nodes cannot have children in the DSL; pop up to nearest frame parent
+            while len(stack) > 1 and stack[-1][2] != "frame":
+                stack.pop()
+            out_depth = stack[-1][1] + 1
+            stack.append((raw_indent, out_depth, ntype))
+
+        nid = f"n{next_num}"
+        next_num += 1
+        name_val: str | None = None
+        props: dict[str, Any] = {}
+        for k_tok, kv_val, q_str, _ in _TOKEN_RE.findall(rest):
+            if q_str and name_val is None:
+                name_val = json.loads(q_str)
+                continue
+            if not k_tok:
+                continue
+            k = _PROP_ALIASES.get(k_tok.lower(), k_tok.lower())
+            if k not in KNOWN_PROPS:
+                continue
+            v_str = json.loads(kv_val) if kv_val.startswith('"') else kv_val
+            v_clean = str(v_str).strip()
+            if k == "name":
+                name_val = v_clean
+                continue
+            if k == "text":
+                if ntype == "text":
+                    props["text"] = v_clean
+                continue
+            if k in ("color", "fill", "stroke"):
+                if _re.fullmatch(r"#[0-9A-Fa-f]{3}", v_clean):
+                    v_clean = "#" + "".join(ch * 2 for ch in v_clean[1:])
+                if _re.fullmatch(r"#[0-9A-Fa-f]{6}", v_clean):
+                    props[k] = v_clean.upper()
+                continue
+            if k in ENUMS:
+                vl = v_clean.lower()
+                if k == "layout":
+                    vl = {"vertical": "col", "column": "col", "vbox": "col", "horizontal": "row", "hbox": "row"}.get(vl, vl)
+                elif k == "align":
+                    vl = {"middle": "center", "left": "start", "top": "start", "flex-start": "start", "right": "end", "bottom": "end", "flex-end": "end"}.get(vl, vl)
+                elif k == "justify":
+                    vl = {"space-between": "between", "middle": "center", "left": "start", "top": "start", "flex-start": "start", "right": "end", "bottom": "end", "flex-end": "end"}.get(vl, vl)
+                if vl in ENUMS[k]:
+                    props[k] = vl
+                continue
+            if k == "pad":
+                vp = _re.sub(r"px\b", "", v_clean).replace(",", " ").strip()
+                if _re.fullmatch(r"\d+", vp):
+                    props["pad"] = int(vp)
+                elif _re.fullmatch(r"\d+( \d+){1,3}", vp):
+                    props["pad"] = vp
+                continue
+            if k == "weight" and v_clean.lower() in _WEIGHT_MAP:
+                props["weight"] = _WEIGHT_MAP[v_clean.lower()]
+                continue
+            if k == "opacity":
+                try:
+                    op_f = float(v_clean.rstrip("%")) / (100.0 if v_clean.endswith("%") else 1.0)
+                    if 0.0 <= op_f <= 1.0:
+                        props["opacity"] = round(op_f, 2)
+                except ValueError:
+                    pass
+                continue
+            if k in ("size", "weight", "gap", "radius", "w", "h", "x", "y"):
+                vn = _re.sub(r"px\b", "", v_clean).strip()
+                if _re.fullmatch(r"\d+(?:\.0+)?", vn):
+                    props[k] = int(float(vn))
+
+        if ntype == "text" and "text" not in props:
+            props["text"] = name_val or "Label"
+        parts = [f"{'  ' * out_depth}{ntype}#{nid}"]
+        if name_val:
+            parts.append(json.dumps(name_val, ensure_ascii=False))
+        for pk, pv in props.items():
+            parts.append(f"{pk}={format_value(pk, pv)}")
+        out_lines.append(" ".join(parts))
+
+    return "\n".join(out_lines)
+
+
 def validate_screen_doc(text: str) -> tuple[Any, list[str]]:
+    canon = canonicalize_screen_dsl(text)
     try:
-        doc = parse(text)
+        doc = parse(canon)
     except Exception as e:  # noqa: BLE001
         return None, [f"parse error: {e}"]
     nodes = [n for n, _ in walk(doc)]
@@ -475,7 +616,7 @@ def main() -> None:
                     cand_dsl = strip_fences(out_txt).strip()
                     doc_cand, errs_s = validate_screen_doc(cand_dsl)
                     if not errs_s and doc_cand is not None:
-                        dsl_p.write_text(cand_dsl + "\n")
+                        dsl_p.write_text(serialize(doc_cand) + "\n")
                         screen_docs[idx] = (f"{args.screen_prefix}{idx:03d}", doc_cand, ds)
                         stats["screens_ok"] += 1
                     else:

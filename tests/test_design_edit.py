@@ -1347,3 +1347,18 @@ def test_v18_syntax_cascade_gguf_and_pattern_copy(tmp_path):
     test_screens = {r["screen_id"] for r in split_v4 if r["split"] == "test"}
     assert not (dev_screens & test_screens) and len(test_screens) >= 6
 
+    from scripts.build_eval_v4 import canonicalize_screen_dsl, validate_screen_doc
+
+    messy_screen = "\n".join(
+        ['div#root "Page" direction=vertical width="1200px" padding=24px background="#FFF" gap=16']
+        + [
+            f'    card#dup "Row {k}" layout=horizontal justify=space-between align=middle padding="8,16" border=#E5E7EB rounded=8\n'
+            f'        label#dup "Title" text="Item {k}" font_size=14px font_weight=semibold text_color=#111827'
+            for k in range(20)
+        ]
+    )
+    doc_m, errs_m = validate_screen_doc(messy_screen)
+    assert doc_m is not None and not errs_m
+    assert 'justify=between' in canonicalize_screen_dsl(messy_screen)
+
+
