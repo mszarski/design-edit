@@ -103,6 +103,18 @@ python3 /tmp/repo/code/scripts/eval_model.py \\
     }
 
 
+def _mm_to_text_prompt(mm_prompt: list[dict]) -> list[dict]:
+    out = []
+    for m in mm_prompt:
+        c = m["content"]
+        if isinstance(c, list):
+            txt = "\n".join(b.get("text") or "" for b in c if isinstance(b, dict) and b.get("type") == "text")
+        else:
+            txt = str(c)
+        out.append({"role": m["role"], "content": txt})
+    return out
+
+
 def build_v17_datasets(
     pool_jsonl: Path,
     hint_traces_path: Path,
@@ -112,6 +124,7 @@ def build_v17_datasets(
     rl_text_repo: str,
     rl_vis_repo: str,
     seed: int = 17,
+    skip_sft: bool = False,
 ) -> dict[str, int]:
     from datasets import Dataset, DatasetDict, Image, Sequence
     from huggingface_hub import create_repo
@@ -125,70 +138,71 @@ def build_v17_datasets(
     rng = random.Random(seed)
     pool_rows = [json.loads(l) for l in open(pool_jsonl) if l.strip()]
 
-    # 1. Build SFT dataset: concise --concise-hint audit+copy rows + concise 2-turn review rows
-    sft_hint_path = ROOT / "data/v17_sft_hint.jsonl"
-    sft_rev_path = ROOT / "data/v17_sft_review.jsonl"
-    subprocess.run(
-        [
-            sys.executable, "scripts/filter_traces.py",
-            "--dataset", str(pool_jsonl), "--traces", str(hint_traces_path),
-            "--reject-hint-leak", "--max-tokens", "2048", "--select", "shortest",
-            "--out", str(sft_hint_path),
-        ],
-        cwd=str(ROOT), env=env_with_token(), check=True,
-    )
-    subprocess.run(
-        [
-            sys.executable, "scripts/filter_traces.py",
-            "--dataset", str(pool_jsonl), "--traces", str(review_traces_path),
-            "--review", "--review-geometry", "--max-tokens", "2560", "--select", "shortest",
-            "--max-confirm-ratio", "0.25", "--out", str(sft_rev_path),
-        ],
-        cwd=str(ROOT), env=env_with_token(), check=True,
-    )
-    hint_sft = [json.loads(l) for l in open(sft_hint_path) if l.strip()]
-    rev_sft = [json.loads(l) for l in open(sft_rev_path) if l.strip()]
-    target_kinds = {"v3_system_audit", "v3_pattern_copy", "v2_consistency"}
+    n_sft = 0
+    if not skip_sft:
+        sft_hint_path = ROOT / "data/v17_sft_hint.jsonl"
+        sft_rev_path = ROOT / "data/v17_sft_review.jsonl"
+        subprocess.run(
+            [
+                sys.executable, "scripts/filter_traces.py",
+                "--dataset", str(pool_jsonl), "--traces", str(hint_traces_path),
+                "--reject-hint-leak", "--max-tokens", "2048", "--select", "shortest",
+                "--out", str(sft_hint_path),
+            ],
+            cwd=str(ROOT), env=env_with_token(), check=True,
+        )
+        subprocess.run(
+            [
+                sys.executable, "scripts/filter_traces.py",
+                "--dataset", str(pool_jsonl), "--traces", str(review_traces_path),
+                "--review", "--review-geometry", "--max-tokens", "2560", "--select", "shortest",
+                "--max-confirm-ratio", "0.25", "--out", str(sft_rev_path),
+            ],
+            cwd=str(ROOT), env=env_with_token(), check=True,
+        )
+        hint_sft = [json.loads(l) for l in open(sft_hint_path) if l.strip()]
+        rev_sft = [json.loads(l) for l in open(sft_rev_path) if l.strip()]
+        target_kinds = {"v3_system_audit", "v3_pattern_copy", "v2_consistency"}
 
-    # Deduplicate Turn-1 prompts preferring concise hint traces on audit/copy/consistency
-    seen_sft: set[tuple[str, str, str]] = set()
-    focus_sft, anchor_sft = [], []
-    for r in hint_sft + rev_sft:
-        turn_tag = r.get("turn", "first")
-        key = (turn_tag, r["before"][:140], r["instruction"])
-        if key in seen_sft:
-            continue
-        seen_sft.add(key)
-        row_norm = {
-            "prompt": r["prompt"],
-            "completion": r["completion"],
-            "before": r.get("before", ""),
-            "after": r.get("after", ""),
-            "kind": r.get("kind", ""),
-            "instruction": r.get("instruction", ""),
-            "orig_instruction": r.get("orig_instruction", ""),
-            "relax": r.get("relax", "[]"),
-            "alts": r.get("alts", "[]"),
-            "refs": r.get("refs", "[]"),
-            "design_system": r.get("design_system", ""),
-            "turn": turn_tag,
-            "episode": r.get("episode", "hint_or_first"),
-        }
-        if r.get("kind") in target_kinds:
-            focus_sft.append(row_norm)
-        else:
-            anchor_sft.append(row_norm)
+        seen_sft: set[tuple[str, str, str]] = set()
+        focus_sft, anchor_sft = [], []
+        for r in hint_sft + rev_sft:
+            turn_tag = r.get("turn", "first")
+            key = (turn_tag, r["before"][:140], r["instruction"])
+            if key in seen_sft:
+                continue
+            seen_sft.add(key)
+            row_norm = {
+                "prompt": r["prompt"],
+                "completion": r["completion"],
+                "before": r.get("before", ""),
+                "after": r.get("after", ""),
+                "kind": r.get("kind", ""),
+                "instruction": r.get("instruction", ""),
+                "orig_instruction": r.get("orig_instruction", ""),
+                "relax": r.get("relax", "[]"),
+                "alts": r.get("alts", "[]"),
+                "refs": r.get("refs", "[]"),
+                "design_system": r.get("design_system", ""),
+                "turn": turn_tag,
+                "episode": r.get("episode", "hint_or_first"),
+            }
+            if r.get("kind") in target_kinds:
+                focus_sft.append(row_norm)
+            else:
+                anchor_sft.append(row_norm)
 
-    rng.shuffle(anchor_sft)
-    sft_all = focus_sft + anchor_sft[: max(500, int(len(focus_sft) * 1.15))]
-    rng.shuffle(sft_all)
-    create_repo(sft_repo, repo_type="dataset", private=True, exist_ok=True, token=tok)
-    Dataset.from_list(sft_all).push_to_hub(sft_repo, split="train", private=True, token=tok)
-    sync_code_to_dataset(sft_repo)
-    print(f"Pushed v17 SFT: {len(sft_all)} rows (focus={len(focus_sft)}) -> {sft_repo}", flush=True)
-    print("  SFT kinds:", Counter(r["kind"] for r in sft_all), flush=True)
+        rng.shuffle(anchor_sft)
+        sft_all = focus_sft + anchor_sft[: max(500, int(len(focus_sft) * 1.15))]
+        rng.shuffle(sft_all)
+        n_sft = len(sft_all)
+        create_repo(sft_repo, repo_type="dataset", private=True, exist_ok=True, token=tok)
+        Dataset.from_list(sft_all).push_to_hub(sft_repo, split="train", private=True, token=tok)
+        sync_code_to_dataset(sft_repo)
+        print(f"Pushed v17 SFT: {len(sft_all)} rows (focus={len(focus_sft)}) -> {sft_repo}", flush=True)
+        print("  SFT kinds:", Counter(r["kind"] for r in sft_all), flush=True)
 
-    # 2. Build Multimodal & Text RL datasets (preserving exact v16 109-row heldout split)
+    # 2. Build Multimodal & Text RL datasets in a SINGLE Chromium pass (preserving exact v16 109-row heldout split)
     unhint_traces = [json.loads(l) for l in open(review_traces_path) if l.strip()]
     hint_by_idx = {json.loads(l)["index"]: json.loads(l) for l in open(hint_traces_path) if l.strip()}
 
@@ -197,15 +211,9 @@ def build_v17_datasets(
         n_heldout=0, check_geometry=True, review_vision=True,
         confirm_share=0.30, revert_share=0.25, seed=seed,
     )
-    train_txt, _ = build_rl_splits(
-        pool_rows, unhint_traces,
-        n_heldout=0, check_geometry=True, review_vision=False,
-        confirm_share=0.30, revert_share=0.25, seed=seed,
-    )
 
-    # Rescue 0/4 audit & pattern_copy items solved via concise hint so GRPO trains on them too!
     already_instr = {r["instruction"] for r in train_vis}
-    rescued_vis, rescued_txt = [], []
+    rescued_vis = []
     with Renderer() as rend:
         for tr in unhint_traces:
             idx = tr["index"]
@@ -228,7 +236,6 @@ def build_v17_datasets(
             base_row["checks"] = ch_clean
             base_row["turn"] = "first"
             base_row["base_solve_rate"] = 0.0
-            rescued_txt.append({**base_row, "prompt": ex["prompt"]})
             rescued_vis.append({**base_row, "prompt": normalize_mm_prompt(ex["prompt"]), "images": []})
 
             b_doc = parse(ex["before"])
@@ -238,24 +245,17 @@ def build_v17_datasets(
                     {"role": "assistant", "content": strip_fences(over_p).strip()},
                     {"role": "user", "content": review_message(ex["prompt"], over_p, renderer=rend)},
                 ]
-                rescued_txt.append({**base_row, "prompt": conv, "turn": "review_revert"})
                 conv_mm, imgs = _attach_vision_diff(conv, ex["before"], over_p, rend)
                 rescued_vis.append({**base_row, "prompt": conv_mm, "turn": "review_revert", "images": imgs})
             if len(rescued_vis) >= 160:
                 break
 
-    def _rebalance(rows_list: list[dict], extra_list: list[dict]) -> list[dict]:
-        foc = [r for r in (rows_list + extra_list) if r["kind"] in ("v3_system_audit", "v3_pattern_copy")]
-        oth = [r for r in rows_list if r["kind"] not in ("v3_system_audit", "v3_pattern_copy")]
-        rng.shuffle(oth)
-        # Target ~38-42% audit + pattern_copy share
-        max_oth = max(420, int(len(foc) * 1.45))
-        merged = foc + oth[:max_oth]
-        rng.shuffle(merged)
-        return merged
-
-    final_vis = _rebalance(train_vis, rescued_vis)
-    final_txt = _rebalance(train_txt, rescued_txt)
+    foc = [r for r in (train_vis + rescued_vis) if r["kind"] in ("v3_system_audit", "v3_pattern_copy")]
+    oth = [r for r in train_vis if r["kind"] not in ("v3_system_audit", "v3_pattern_copy")]
+    rng.shuffle(oth)
+    final_vis = foc + oth[: max(420, int(len(foc) * 1.45))]
+    rng.shuffle(final_vis)
+    final_txt = [{**{k: v for k, v in r.items() if k != "images"}, "prompt": _mm_to_text_prompt(r["prompt"])} for r in final_vis]
 
     held_raw = [json.loads(l) for l in open(heldout_jsonl) if l.strip()]
     held_txt = [{c: r.get(c, "") for c in RL_COLS} for r in held_raw]
@@ -277,7 +277,7 @@ def build_v17_datasets(
     )
     sync_code_to_dataset(rl_vis_repo)
     print(f"Pushed v17 RL Vision: {len(final_vis)} train ({Counter(r['kind'] for r in final_vis)}) / {len(held_vis)} heldout -> {rl_vis_repo}", flush=True)
-    return {"n_sft": len(sft_all), "n_rl_train": len(final_vis), "n_rescued": len(rescued_vis)}
+    return {"n_sft": n_sft, "n_rl_train": len(final_vis), "n_rescued": len(rescued_vis)}
 
 
 def main() -> None:
@@ -433,6 +433,25 @@ python3 /tmp/repo/code/scripts/sample_traces.py \\
         save()
         print(f"Downloaded hint traces + {len(merged_rows)} review rollout prompts!", flush=True)
 
+    def _ensure_sft_launched() -> None:
+        if not state.get("sft_job") or inspect_stage(state["sft_job"]) in ("ERROR", "CANCELED"):
+            state["sft_job"] = launch_docker_job(
+                name="caveling-v17-sft", flavor="rtx-pro-6000", timeout="3h",
+                inner_bash=f"""set -euo pipefail
+uv pip install --system -q -U "trl>=1.17.1" "peft>=0.20" "datasets>=3.0" "accelerate>=1.0" trackio bitsandbytes "kernels>=0.19.1,<0.20"
+python3 -c 'from huggingface_hub import snapshot_download; snapshot_download("{args.sft_ds_repo}", repo_type="dataset", allow_patterns=["code/**"], local_dir="/tmp/repo")'
+python3 /tmp/repo/code/scripts/train_sft.py \\
+  --dataset {args.sft_ds_repo} --model {args.model} --output {args.sft_out_repo} \\
+  --epochs 1.0 --lr 5e-5 --lora-r 32 --batch-size 1 --grad-accum 16 \\
+  --max-length 8192 --val-frac 0.05 --adapter-only --report-to none
+""",
+            )
+            save()
+            print("Launched v17 SFT:", state["sft_job"], flush=True)
+
+    if state.get("sft_ds_pushed"):
+        _ensure_sft_launched()
+
     # Stage 2: Build v17 SFT + Multimodal RL datasets
     if not state.get("datasets_built"):
         counts = build_v17_datasets(
@@ -443,26 +462,15 @@ python3 /tmp/repo/code/scripts/sample_traces.py \\
             sft_repo=args.sft_ds_repo,
             rl_text_repo=args.rl_ds_repo,
             rl_vis_repo=args.rl_vis_ds_repo,
+            skip_sft=bool(state.get("sft_ds_pushed")),
         )
+        state["sft_ds_pushed"] = True
         state["dataset_counts"] = counts
         state["datasets_built"] = True
         save()
 
     # Stage 3: Launch Concurrent Direct-from-v16 GRPO + (v17 SFT -> v17 SFT+GRPO)
-    if not state.get("sft_job") or inspect_stage(state["sft_job"]) in ("ERROR", "CANCELED"):
-        state["sft_job"] = launch_docker_job(
-            name="caveling-v17-sft", flavor="rtx-pro-6000", timeout="3h",
-            inner_bash=f"""set -euo pipefail
-uv pip install --system -q -U "trl>=1.17.1" "peft>=0.20" "datasets>=3.0" "accelerate>=1.0" trackio bitsandbytes "kernels>=0.19.1,<0.20"
-python3 -c 'from huggingface_hub import snapshot_download; snapshot_download("{args.sft_ds_repo}", repo_type="dataset", allow_patterns=["code/**"], local_dir="/tmp/repo")'
-python3 /tmp/repo/code/scripts/train_sft.py \\
-  --dataset {args.sft_ds_repo} --model {args.model} --output {args.sft_out_repo} \\
-  --epochs 1.0 --lr 5e-5 --lora-r 32 --batch-size 1 --grad-accum 16 \\
-  --max-length 8192 --val-frac 0.05 --adapter-only --report-to none
-""",
-        )
-        save()
-        print("Launched v17 SFT:", state["sft_job"], flush=True)
+    _ensure_sft_launched()
 
     if not state.get("grpo_direct_job") or inspect_stage(state["grpo_direct_job"]) in ("ERROR", "CANCELED"):
         state["grpo_direct_job"] = launch_docker_job(
