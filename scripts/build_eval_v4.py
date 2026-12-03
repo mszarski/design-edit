@@ -420,6 +420,8 @@ def main() -> None:
     ap.add_argument("--screen-prefix", default="v4s")
     ap.add_argument("--merge-repos", default="", help="Comma-separated shard dataset repos to deterministically merge into --out/--push")
     ap.add_argument("--vllm", action="store_true", help="Run open-weight writer locally via batched vLLM (100% seed-pinned)")
+    ap.add_argument("--no-writer-think", action="store_true", help="Disable writer chain-of-thought (e.g. for fast MoE Instruct checkpoints)")
+    ap.add_argument("--push-each-wave", action="store_true", help="Checkpoint eval_v4.jsonl + raw_work/ to --push after every wave")
     ap.add_argument("--writer", default="Qwen/Qwen3-32B")
     ap.add_argument("--reviewer", default="deepseek-ai/DeepSeek-V3.2")
     ap.add_argument("--workers", type=int, default=16)
@@ -561,10 +563,13 @@ def main() -> None:
         def batch_write(prompts: list[str], max_tokens: int, seed_val: int, *, enable_thinking: bool = True) -> list[str]:
             if not prompts:
                 return []
-            sp = SamplingParams(temperature=0.6, top_p=0.95, max_tokens=max_tokens, seed=seed_val)
+            use_tk = enable_thinking and not args.no_writer_think
+            eff_max = min(max_tokens, 6144) if not use_tk else max_tokens
+            sp = SamplingParams(temperature=0.6, top_p=0.95, max_tokens=eff_max, seed=seed_val)
             convs = [[{"role": "user", "content": p}] for p in prompts]
-            outs = llm.chat(convs, sp, chat_template_kwargs={"enable_thinking": enable_thinking}, use_tqdm=True)
-            return [_clean_writer_reply(o.outputs[0].text, require_closed=enable_thinking) for o in outs]
+            tk_kw = {} if args.no_writer_think else {"chat_template_kwargs": {"enable_thinking": use_tk}}
+            outs = llm.chat(convs, sp, use_tqdm=True, **tk_kw)
+            return [_clean_writer_reply(o.outputs[0].text, require_closed=use_tk) for o in outs]
     else:
 
         def batch_write(prompts: list[str], max_tokens: int, seed_val: int, *, enable_thinking: bool = True) -> list[str]:
@@ -769,6 +774,36 @@ def main() -> None:
                         stats["rejected_review"] += 1
 
             print(f"[eval_v4 wave {s_start}..{s_indices[-1]} done] stats={stats}", flush=True)
+            if args.push_each_wave and args.push and stats["approved"] > 0:
+                from huggingface_hub import HfApi, create_repo
+
+                w_rows: list[dict[str, Any]] = []
+                for f_w in sorted((work / "approved").glob("*.json")):
+                    pw = json.loads(f_w.read_text())
+                    mw = json.loads((work / "screens" / f"{pw['screen_id']}.json").read_text())
+                    dw = parse((work / "screens" / f"{pw['screen_id']}.dsl").read_text().strip())
+                    dsw = render_design_system(sample_design_system(int(mw["ds_seed"])))
+                    ptw = strip_fences(pw["reference_patch"]).strip()
+                    w_rows.append({
+                        "prompt": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_message_ds(serialize(dw), dsw, pw["request"])}],
+                        "completion": [{"role": "assistant", "content": ptw}],
+                        "before": serialize(dw), "after": serialize(apply_patch(dw, ptw)), "kind": f"v3_{pw['kind']}",
+                        "instruction": pw["request"], "orig_instruction": pw["request"], "relax": "[]", "alts": "[]", "refs": "[]",
+                        "criteria": json.dumps(pw["criteria"]), "design_system": dsw, "screen": mw["screen"],
+                        "screen_id": pw["screen_id"], "item_id": f_w.stem, "checks": json.dumps(pw["checks"]),
+                        "allowed": json.dumps(pw["allowed"]), "alternatives": json.dumps(pw.get("alternatives", [])),
+                        "traps": json.dumps(pw.get("traps", [])), "notes": pw.get("notes", ""),
+                        "review": f"[{pw.get('reviewer', args.reviewer)}] {pw.get('review', '')}",
+                    })
+                w_rows = assign_splits_v4(w_rows, test_share=0.72)
+                w_out = ROOT / args.out
+                w_out.parent.mkdir(parents=True, exist_ok=True)
+                w_out.write_text("".join(json.dumps(r) + "\n" for r in w_rows))
+                create_repo(args.push, repo_type="dataset", private=True, exist_ok=True, token=tok)
+                api_w = HfApi(token=tok)
+                api_w.upload_file(path_or_fileobj=str(w_out), path_in_repo="eval_v4.jsonl", repo_id=args.push, repo_type="dataset")
+                api_w.upload_folder(repo_id=args.push, repo_type="dataset", folder_path=str(work), path_in_repo="raw_work")
+                print(f"[eval_v4 wave checkpoint] pushed {len(w_rows)} approved rows -> {args.push}", flush=True)
     finally:
         geo_pool.submit(_close_geo).result()
         geo_pool.shutdown(wait=False)
@@ -852,4 +887,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
