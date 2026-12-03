@@ -72,6 +72,7 @@ def review_content(prompt: list, output: str):
     import base64
 
     from design_edit.goal_reward import focus_node
+    from design_edit.revise import normalize_patch_syntax
     from design_edit.schema import apply_patch, parse, parse_patch, strip_fences
 
     global _RENDERER
@@ -80,7 +81,8 @@ def review_content(prompt: list, output: str):
 
         _RENDERER = Renderer().__enter__()
     design = _design_of(prompt)
-    clean_patch = strip_fences(output).strip()
+    raw_p = strip_fences(output).strip()
+    clean_patch = raw_p if getattr(ARGS, "no_normalize_syntax", False) else normalize_patch_syntax(raw_p)
     try:
         before = parse(design)
         after = apply_patch(before, clean_patch)
@@ -228,6 +230,11 @@ def main() -> None:
                     help="sampling temperature used only on --retry-invalid fallback attempts")
     ap.add_argument("--retry-presence-penalty", type=float, default=0.1,
                     help="presence_penalty used on --retry-invalid fallback attempts to break greedy audit loops")
+    ap.add_argument("--no-normalize-syntax", action="store_true",
+                    help="disable deterministic patch target/indent syntax normalization in revise.py")
+    ap.add_argument("--escalate-from", default=None,
+                    help="verifier-routed cascade: local path or '<dataset_repo>:<path_in_repo>' of fast-tier eval JSON; "
+                         "runs --model ONLY on rows flagged by needs_cascade_escalation()")
     args = ap.parse_args()
     global ARGS
     ARGS = args
@@ -326,9 +333,10 @@ def main() -> None:
                 # Guard Turn 1 against truncated reasoning (same failure mode as Turn 2 when <think> opens in prompt).
                 texts = [o.outputs[0].text if (o.outputs[0].finish_reason == "stop" or not thinking_on) else ""
                          for o in outs]
+                norm_syn = not args.no_normalize_syntax
                 for att in range(args.retry_invalid):
                     bad = [idx for idx, (p, t) in enumerate(zip(prompts, texts))
-                           if needs_sampling_retry(p, t, require_closed_think=thinking_on)]
+                           if needs_sampling_retry(p, t, require_closed_think=thinking_on, normalize_syntax=norm_syn)]
                     if not bad:
                         break
                     rparams = SamplingParams(
@@ -343,7 +351,7 @@ def main() -> None:
                     recovered = 0
                     for idx, ro in zip(bad, routs):
                         cand = ro.outputs[0].text if (ro.outputs[0].finish_reason == "stop" or not thinking_on) else ""
-                        if cand and not needs_sampling_retry(prompts[idx], cand, require_closed_think=thinking_on):
+                        if cand and not needs_sampling_retry(prompts[idx], cand, require_closed_think=thinking_on, normalize_syntax=norm_syn):
                             texts[idx] = cand
                             recovered += 1
                     print(f"Turn-1 retry #{att + 1}: recovered {recovered}/{len(bad)} invalid/unclosed outputs", flush=True)
@@ -351,16 +359,25 @@ def main() -> None:
                 generate._shown = True
                 for t in texts[:2]:
                     print("raw output sample:", repr(t[:200]), flush=True)
-            for _ in range(args.revise_rounds):  # propose -> apply -> review -> revise
-                from design_edit.revise import resolve_revision
+            norm_syn = not args.no_normalize_syntax
+            if norm_syn and args.revise_rounds == 0:
+                from design_edit.revise import repack_normalized_answer
 
-                convs = [p + [{"role": "assistant", "content": strip_fences(t, require_closed_think=thinking_on)},
+                texts = [repack_normalized_answer(t, require_closed_think=thinking_on) for t in texts]
+            for _ in range(args.revise_rounds):  # propose -> apply -> review -> revise
+                from design_edit.revise import normalize_patch_syntax, resolve_revision
+
+                def _assistant_patch(txt: str) -> str:
+                    rp = strip_fences(txt, require_closed_think=thinking_on)
+                    return normalize_patch_syntax(rp) if norm_syn else rp
+
+                convs = [p + [{"role": "assistant", "content": _assistant_patch(t)},
                               {"role": "user", "content": review_content(p, t)}] for p, t in zip(prompts, texts)]
                 outs = llm.chat(convs, params, chat_template_kwargs=tkw, use_tqdm=False)
                 revised = [o.outputs[0].text if o.outputs[0].finish_reason == "stop" else "" for o in outs]
                 for att in range(args.retry_invalid):
                     bad = [idx for idx, (p, t, r) in enumerate(zip(prompts, texts, revised))
-                           if needs_revision_retry(p, t, r, require_closed_think=thinking_on)]
+                           if needs_revision_retry(p, t, r, require_closed_think=thinking_on, normalize_syntax=norm_syn)]
                     if not bad:
                         break
                     rparams = SamplingParams(
@@ -375,11 +392,11 @@ def main() -> None:
                     recovered = 0
                     for idx, ro in zip(bad, routs):
                         cand = ro.outputs[0].text if ro.outputs[0].finish_reason == "stop" else ""
-                        if cand and not needs_revision_retry(prompts[idx], texts[idx], cand, require_closed_think=thinking_on):
+                        if cand and not needs_revision_retry(prompts[idx], texts[idx], cand, require_closed_think=thinking_on, normalize_syntax=norm_syn):
                             revised[idx] = cand
                             recovered += 1
                     print(f"Turn-2 retry #{att + 1}: recovered {recovered}/{len(bad)} invalid/unclosed revisions", flush=True)
-                texts = [resolve_revision(p, t, r, require_closed_think=thinking_on)
+                texts = [resolve_revision(p, t, r, require_closed_think=thinking_on, normalize_syntax=norm_syn)
                          for p, t, r in zip(prompts, texts, revised)]
             if args.completeness_check:
                 convs = [p + [{"role": "assistant", "content": strip_fences(t, require_closed_think=thinking_on)},
@@ -434,14 +451,116 @@ def main() -> None:
                                  pad_token_id=tok.pad_token_id, eos_token_id=eos_ids or tok.eos_token_id)
             return tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=not keep_special)
 
+    def _load_fast_rows(spec: str) -> list[dict]:
+        p_local = Path(spec)
+        if p_local.is_file():
+            return json.loads(p_local.read_text())["rows"]
+        if ":" in spec:
+            from huggingface_hub import hf_hub_download
+
+            r_id, r_file = spec.split(":", 1)
+            dl = hf_hub_download(r_id, r_file, repo_type="dataset")
+            return json.loads(Path(dl).read_text())["rows"]
+        raise FileNotFoundError(f"--escalate-from spec not found: {spec}")
+
     overall = {}
     for split in args.splits.split(","):
-        ds = load_dataset(args.dataset, split=split)
+        if args.dataset.endswith(".jsonl") and Path(args.dataset).is_file():
+            ds = load_dataset("json", data_files={split: args.dataset}, split=split)
+        else:
+            ds = load_dataset(args.dataset, split=split)
         if args.n:
             ds = ds.select(range(min(args.n, len(ds))))
-        result = evaluate(ds, generate, batch_size=args.batch)
+
+        esc_meta = {}
+        if args.escalate_from:
+            from collections import Counter
+            from design_edit.revise import needs_cascade_escalation, repack_normalized_answer
+
+            fast_rows = _load_fast_rows(args.escalate_from)[: len(ds)]
+            assert len(fast_rows) == len(ds), f"fast rows {len(fast_rows)} != dataset {len(ds)}"
+            rend = _renderer() if (args.review_geometry or use_mm) else None
+            esc_indices: list[int] = []
+            reasons = Counter()
+            cached_outs: dict[int, str] = {}
+            for i in range(len(ds)):
+                row_i = ds[i]
+                fast_out = fast_rows[i]["output"]
+                if not args.no_normalize_syntax:
+                    fast_out = repack_normalized_answer(fast_out)
+                need, why = needs_cascade_escalation(
+                    row_i["before"],
+                    fast_out,
+                    ds_text=row_i.get("design_system"),
+                    instruction=row_i.get("instruction"),
+                    renderer=rend,
+                )
+                if need:
+                    esc_indices.append(i)
+                    reasons[why.split(":", 1)[0]] += 1
+                else:
+                    cached_outs[i] = fast_out
+            print(
+                f"Cascade router: escalating {len(esc_indices)}/{len(ds)} "
+                f"({100.0 * len(esc_indices) / max(1, len(ds)):.1f}%) rows -> {dict(reasons)}",
+                flush=True,
+            )
+            esc_outs: dict[int, str] = {}
+            if esc_indices:
+                sub_ds = ds.select(esc_indices)
+                sub_res = evaluate(sub_ds, generate, batch_size=args.batch)
+                for pos, orig_idx in enumerate(esc_indices):
+                    esc_outs[orig_idx] = sub_res["rows"][pos]["output"]
+
+            hard_fail = ("empty_or_unclosed", "patch_error", "noop", "dsl_violation")
+
+            def _routed_generate(batch_prompts):
+                out_batch = []
+                cur = getattr(_routed_generate, "_cursor", 0)
+                for k_off in range(len(batch_prompts)):
+                    idx_g = cur + k_off
+                    if idx_g in cached_outs:
+                        out_batch.append(cached_outs[idx_g])
+                    else:
+                        slow_raw = esc_outs[idx_g]
+                        slow_cand = repack_normalized_answer(slow_raw) if not args.no_normalize_syntax else slow_raw
+                        fast_cand = (
+                            repack_normalized_answer(fast_rows[idx_g]["output"])
+                            if not args.no_normalize_syntax
+                            else fast_rows[idx_g]["output"]
+                        )
+                        sn, swhy = needs_cascade_escalation(
+                            ds[idx_g]["before"],
+                            slow_cand,
+                            ds_text=ds[idx_g].get("design_system"),
+                            renderer=rend,
+                            max_think_words=0,
+                            max_patch_ops=0,
+                        )
+                        _, fwhy = needs_cascade_escalation(
+                            ds[idx_g]["before"],
+                            fast_cand,
+                            ds_text=ds[idx_g].get("design_system"),
+                            instruction=ds[idx_g].get("instruction"),
+                            renderer=rend,
+                        )
+                        if sn and any(swhy.startswith(p) for p in hard_fail) and not any(fwhy.startswith(p) for p in hard_fail):
+                            out_batch.append(fast_cand)
+                        else:
+                            out_batch.append(slow_cand)
+                _routed_generate._cursor = cur + len(batch_prompts)
+                return out_batch
+
+            result = evaluate(ds, _routed_generate, batch_size=max(1, len(ds)))
+            esc_meta = {
+                "escalated_count": len(esc_indices),
+                "escalation_rate": round(len(esc_indices) / max(1, len(ds)), 4),
+                "escalation_reasons": dict(reasons),
+            }
+        else:
+            result = evaluate(ds, generate, batch_size=args.batch)
         print(f"\n=== {split} (n={len(ds)}) ===\n{format_report(result)}", flush=True)
-        overall[split] = result["overall"]
+        overall[split] = {**result["overall"], **esc_meta}
         outs = [r.get("output", "") for r in result.get("rows", [])]
         if outs:
             splits = [split_reasoning(o, require_closed_think=thinking_on) for o in outs]

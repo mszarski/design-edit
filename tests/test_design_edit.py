@@ -1166,3 +1166,184 @@ def test_retry_predicates_and_v17_synthesizers():
     cpy = synthesize_pattern_copy_item(doc, ds_txt, random.Random(2), item_id="c1", screen_id="s1")
     assert cpy is not None and cpy["design_system"] == ds_txt
     assert grade_checks(cpy["before"], cpy["completion"][0]["content"], cpy["checks"], cpy["allowed"], ds_txt)["pass"]
+
+
+def test_v18_syntax_cascade_gguf_and_pattern_copy(tmp_path):
+    import json
+    import random
+    import struct
+    from design_edit.checks import grade_checks
+    from design_edit.design_system import render_design_system, sample_design_system
+    from design_edit.revise import (
+        needs_cascade_escalation,
+        normalize_patch_syntax,
+        repack_normalized_answer,
+        resolve_revision,
+    )
+    from scripts.build_eval_v4 import assign_splits_v4
+    from scripts.build_v18_pattern_copy import synthesize_v18_pattern_copy_item
+    from scripts.cascade_eval import route_cascade_rows
+    from scripts.export_caveling_gguf import GGUF_TO_SAFETENSOR_SUFFIX, patch_gguf_bf16_attention
+
+    # 1. normalize_patch_syntax repairs frame#nX targets, missing n on #108, and indented child inserts
+    messy = "\n".join([
+        'set text#n2 text="Updated"',
+        'move rect#n3 frame#n1 0',
+        'insert frame#n4 2 frame#108 "Card" layout=col gap=8',
+        '  text#109 "Title" text="Hello" size=14',
+        '  frame#n110 "Badge" layout=row pad=4',
+        '    text#111 "Tag" text="New" size=12',
+    ])
+    assert normalize_patch_syntax(messy) == "\n".join([
+        'set n2 text="Updated"',
+        'move n3 n1 0',
+        'insert n4 2 frame#n108 "Card" layout=col gap=8',
+        'insert n108 0 text#n109 "Title" text="Hello" size=14',
+        'insert n108 1 frame#n110 "Badge" layout=row pad=4',
+        'insert n110 0 text#n111 "Tag" text="New" size=12',
+    ])
+    clean_p = 'insert n1 1 text#n50 "Ok" text="Fine" size=14'
+    assert normalize_patch_syntax(clean_p) == clean_p
+
+    wrapped = f"<|content_thinking|>plan<|end_message|><|message_model|><|content_text|>{messy}<|end_message|>"
+    repacked = repack_normalized_answer(wrapped, require_closed_think=True)
+    assert "<|content_thinking|>plan<|end_message|>" in repacked
+    assert "insert n4 2 frame#n108" in repacked
+
+    before_dsl = "\n".join([
+        'frame#n1 "Root" layout=col gap=8',
+        '  frame#n4 "List" layout=col gap=4',
+        '    text#n2 "Title" text="Old" size=14',
+        '    text#n5 "Sub" text="Keep" size=12',
+        '  rect#n3 "Dot" w=8 h=8 fill=#112233',
+    ])
+    prompt = [{"role": "user", "content": f"Design:\n{before_dsl}\n\nRequest: update."}]
+    rev_resolved = resolve_revision(prompt, clean_p, wrapped, require_closed_think=True)
+    assert schema.apply_patch(schema.parse(before_dsl), schema.strip_fences(rev_resolved)) is not None
+
+    # 2. needs_cascade_escalation & route_cascade_rows
+    ds = sample_design_system(18)
+    ds_txt = render_design_system(ds)
+    ok_patch = f'set n2 text="Clean" size={ds["type"][2]} color={ds["text"]}'
+    lint_patch = 'set n2 text="OffScale" size=19'
+    assert needs_cascade_escalation(before_dsl, ok_patch, ds_text=ds_txt) == (False, "")
+    assert needs_cascade_escalation(before_dsl, "", ds_text=ds_txt)[0] is True
+    assert needs_cascade_escalation(before_dsl, "set n999 size=14", ds_text=ds_txt)[0] is True
+    assert needs_cascade_escalation(before_dsl, lint_patch, ds_text=ds_txt) == (True, "new_lint_issue")
+    long_think = f"<think>{' '.join(['step'] * 800)}</think>\n{ok_patch}"
+    assert needs_cascade_escalation(before_dsl, long_think, ds_text=ds_txt) == (True, "think_uncertainty")
+    drifted_dsl = f'frame#n1 "Root" layout=col gap={ds["spacing"][1]}\n  text#n2 "T" text="Hi" size=19 color={ds["text"]}\n  text#n3 "S" text="Ok" size={ds["type"][2]} color={ds["text"]}'
+    partial_audit = f'set n3 text="Updated"'
+    assert needs_cascade_escalation(
+        drifted_dsl, partial_audit, ds_text=ds_txt, instruction="Do a design-system pass on this screen."
+    ) == (True, "audit_remaining_lint")
+    sib_dsl = "\n".join([
+        f'frame#n1 "List" layout=col gap={ds["spacing"][1]}',
+        f'  frame#n2 "Row1" layout=row gap={ds["spacing"][0]} pad={ds["spacing"][1]} radius={ds["radius"]}',
+        f'    text#n3 "A" text="One" size={ds["type"][2]} color={ds["text"]}',
+        f'  frame#n4 "Row2" layout=row gap={ds["spacing"][0]} pad={ds["spacing"][1]} radius={ds["radius"]}',
+        f'    text#n5 "B" text="Two" size={ds["type"][2]} color={ds["text"]}',
+    ])
+    bad_sib_ins = (
+        f'insert n1 2 frame#n20 "Row3" layout=col gap={ds["spacing"][0]} pad={ds["spacing"][1]} radius={ds["radius"]}\n'
+        f'insert n20 0 text#n21 "C" text="Three" size={ds["type"][2]} color={ds["text"]}'
+    )
+    assert needs_cascade_escalation(sib_dsl, bad_sib_ins, ds_text=ds_txt) == (True, "sibling_prop_mismatch")
+
+    ds_rows = [
+        {"before": before_dsl, "design_system": ds_txt},
+        {"before": before_dsl, "design_system": ds_txt},
+        {"before": before_dsl, "design_system": ds_txt},
+    ]
+    fast_rows = [{"output": ok_patch}, {"output": lint_patch}, {"output": lint_patch}]
+    slow_rows = [{"output": lint_patch}, {"output": ok_patch}, {"output": "set n999 size=14"}]
+    routed, meta = route_cascade_rows(ds_rows, fast_rows, slow_rows)
+    assert meta["n_escalated"] == 2
+    assert routed[0]["tier"] == "fast" and routed[0]["output"] == ok_patch
+    assert routed[1]["tier"] == "slow" and routed[1]["output"] == ok_patch
+    # Row 2: slow raised PatchError while fast only had lint warning -> keeps valid fast patch
+    assert routed[2]["tier"] == "fast_kept_on_slow_invalid"
+
+    # 3. Synthetic GGUF v3 + SafeTensors lossless BF16 attention splice test
+    def _gguf_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    g_tensors = []
+    g_data_chunks = []
+    st_hdr = {}
+    st_chunks = []
+    rel_off = 0
+    st_off = 0
+    for layer_i in range(2):
+        for idx_s, (g_suf, s_suf) in enumerate(GGUF_TO_SAFETENSOR_SUFFIX.items()):
+            rows, cols = 4, 6
+            nbytes = rows * cols * 2
+            old_bytes = bytes([layer_i + 1]) * nbytes
+            new_bytes = bytes([100 + layer_i * 10 + idx_s]) * nbytes
+            g_tensors.append((f"blk.{layer_i}.{g_suf}", [cols, rows], 30, rel_off))
+            g_data_chunks.append(old_bytes)
+            rel_off += nbytes
+            st_hdr[f"model.llm.layers.{layer_i}.{s_suf}"] = {
+                "dtype": "BF16",
+                "shape": [rows, cols],
+                "data_offsets": [st_off, st_off + nbytes],
+            }
+            st_chunks.append(new_bytes)
+            st_off += nbytes
+    # Add one untouched non-attention F32 tensor in GGUF
+    sentinel = b"\xaa\xbb\xcc\xdd" * 8
+    g_tensors.append(("blk.0.attn_norm.weight", [8], 0, rel_off))
+    g_data_chunks.append(sentinel)
+
+    hdr_buf = bytearray(b"GGUF")
+    hdr_buf += struct.pack("<IQQ", 3, len(g_tensors), 1)
+    hdr_buf += _gguf_str("general.alignment") + struct.pack("<II", 4, 32)
+    for name, dims, gtype, roff in g_tensors:
+        hdr_buf += _gguf_str(name) + struct.pack("<I", len(dims))
+        hdr_buf += struct.pack(f"<{len(dims)}Q", *dims)
+        hdr_buf += struct.pack("<IQ", gtype, roff)
+    pad_len = ((len(hdr_buf) + 31) // 32) * 32 - len(hdr_buf)
+    src_gguf = tmp_path / "base.gguf"
+    src_gguf.write_bytes(bytes(hdr_buf) + (b"\x00" * pad_len) + b"".join(g_data_chunks))
+
+    st_json = json.dumps(st_hdr).encode("utf-8")
+    st_file = tmp_path / "merged.safetensors"
+    st_file.write_bytes(struct.pack("<Q", len(st_json)) + st_json + b"".join(st_chunks))
+
+    dst_gguf = tmp_path / "out.gguf"
+    res_g = patch_gguf_bf16_attention(src_gguf, st_file, dst_gguf, expected_layers=2)
+    assert res_g["patched_tensors"] == 14
+    out_bytes = dst_gguf.read_bytes()
+    assert out_bytes.endswith(sentinel)
+    assert bytes([100]) * 48 in out_bytes and bytes([116]) * 48 in out_bytes
+
+    # 4. v18 3-regime pattern_copy synthesizer + eval_v4 screen-disjoint split
+    h1, h2, body, small, cap = ds["type"]
+    sp0, sp1, sp2 = ds["spacing"][0], ds["spacing"][1], ds["spacing"][2]
+    rad = ds["radius"]
+    cards_dsl = "\n".join([
+        f'frame#n1 "Page" layout=col w=1200 gap={sp2} pad={sp2} fill={ds["page"]}',
+        f'  frame#n2 "MetricsRow" layout=row gap={sp1}',
+    ] + [
+        "\n".join([
+            f'    frame#n{10 + k*5} "StatCard" layout=col w=180 gap={sp0} pad={sp1} radius={rad} fill={ds["surface"]} stroke={ds["border"]}',
+            f'      frame#n{11 + k*5} "Top" layout=row gap={sp0} align=center justify=between',
+            f'        rect#n{12 + k*5} "Dot" w=8 h=8 radius=999 fill={ds["brand"]}',
+            f'        text#n{13 + k*5} "Label" text="Metric {k}" size={small} weight=500 color={ds["text_secondary"]}',
+            f'      text#n{14 + k*5} "Val" text="{100 + k}" size={h2} weight=700 color={ds["text"]}',
+        ])
+        for k in range(4)
+    ])
+    cdoc = schema.parse(cards_dsl)
+    for mode in ("deep_positional", "off_system_sibling", "equal_width_row"):
+        item = synthesize_v18_pattern_copy_item(cdoc, ds_txt, random.Random(18), item_id=f"m_{mode}", screen_id="sc", mode=mode)
+        assert item is not None, f"failed mode={mode}"
+        assert grade_checks(item["before"], item["completion"][0]["content"], item["checks"], item["allowed"], ds_txt)["pass"]
+
+    fake_v4 = [{"screen_id": f"v4s{i // 4:03d}", "item_id": f"i{i}"} for i in range(40)]
+    split_v4 = assign_splits_v4(fake_v4, test_share=0.7)
+    dev_screens = {r["screen_id"] for r in split_v4 if r["split"] == "dev"}
+    test_screens = {r["screen_id"] for r in split_v4 if r["split"] == "test"}
+    assert not (dev_screens & test_screens) and len(test_screens) >= 6
+
