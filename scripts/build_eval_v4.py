@@ -276,7 +276,8 @@ def main() -> None:
     ap.add_argument("--items-per-screen", type=int, default=6)
     ap.add_argument("--target-approved", type=int, default=380)
     ap.add_argument("--seed-base", type=int, default=80_000)
-    ap.add_argument("--writer", default="MiniMaxAI/MiniMax-M2.5")
+    ap.add_argument("--vllm", action="store_true", help="Run open-weight writer locally via batched vLLM (100% seed-pinned)")
+    ap.add_argument("--writer", default="Qwen/Qwen3-32B")
     ap.add_argument("--reviewer", default="deepseek-ai/DeepSeek-V3.2")
     ap.add_argument("--workers", type=int, default=16)
     args = ap.parse_args()
@@ -306,6 +307,12 @@ def main() -> None:
         + "\nIMPORTANT: Every layer name and text string must be authentic, coherent product UI copy belonging to the "
         "screen's hierarchy (never append standalone dummy test nodes named 'misaligned-card' or meta-text describing flaws)."
     )
+
+    from design_edit.schema import split_reasoning
+
+    def _clean_writer_reply(raw: str) -> str:
+        _, ans = split_reasoning(raw or "")
+        return (ans or raw or "").strip()
 
     lock = threading.Lock()
     stats = {
@@ -345,240 +352,234 @@ def main() -> None:
 
         return geo_pool.submit(_run).result()
 
-    def ask_writer(prompt: str, max_tokens: int = 16384, seed: int = 0) -> str:
-        return chat(
-            args.writer,
-            [{"role": "user", "content": prompt}],
-            max_tokens=max_tokens,
-            temperature=0.5,
-            token=tok,
-            timeout=140,
-            retries=2,
-            extra={"seed": seed},
-        )
-
     def ask_reviewer(prompt: str) -> dict[str, Any]:
         raw = chat(
             args.reviewer,
             [{"role": "user", "content": prompt}],
-            max_tokens=1024,
+            max_tokens=512,
             temperature=0.0,
             token=tok,
-            timeout=120,
-            retries=2,
+            timeout=90,
+            retries=3,
         )
-        parsed = parse_json(raw)
+        parsed = parse_json(_clean_writer_reply(raw))
         return parsed if isinstance(parsed, dict) else {"verdict": "REJECT", "reason": "unparseable reviewer output"}
 
-    screen_docs: dict[int, tuple[str, Any, str]] = {}
+    if args.vllm:
+        os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+        from vllm import LLM, SamplingParams
 
-    def build_one_screen(idx: int) -> None:
-        sid = f"v4s{idx:03d}"
-        seed = args.seed_base + idx
-        ds = render_design_system(sample_design_system(seed))
-        screen_name = EVAL_V4_SCREENS[idx % len(EVAL_V4_SCREENS)]
-        dsl_path = work / "screens" / f"{sid}.dsl"
-        meta_path = work / "screens" / f"{sid}.json"
-        meta_path.write_text(json.dumps({"screen": screen_name, "ds_seed": seed}, indent=1))
+        llm = LLM(model=args.writer, dtype="bfloat16", max_model_len=24576, gpu_memory_utilization=0.90)
 
-        doc = None
-        if dsl_path.exists():
-            doc, errs = validate_screen_doc(dsl_path.read_text().strip())
-            if errs:
-                doc = None
-        if doc is None:
-            feedback = ""
-            for att in range(3):
-                try:
-                    out = ask_writer(
-                        SCREEN_PROMPT.format(system=SYSTEM_PROMPT, screen_spec=screen_spec, screen=screen_name, ds=ds) + feedback,
-                        max_tokens=16384,
-                        seed=seed * 10 + att,
-                    )
-                except Exception:  # noqa: BLE001
-                    continue
-                cand_txt = strip_fences(out).strip()
-                doc_cand, errs = validate_screen_doc(cand_txt)
-                if not errs and doc_cand is not None:
-                    dsl_path.write_text(cand_txt + "\n")
-                    doc = doc_cand
-                    break
-                feedback = "\n\nRejected: " + "; ".join(errs[:4]) + ". Fix all issues and reply with DSL lines only."
-        with lock:
-            if doc is None:
-                stats["screens_fail"] += 1
-            else:
-                stats["screens_ok"] += 1
-                screen_docs[idx] = (sid, doc, ds)
-                if stats["screens_ok"] % 10 == 0:
-                    print(f"[eval_v4 screens] ready={stats['screens_ok']}/{args.n_screens} fail={stats['screens_fail']}", flush=True)
+        def batch_write(prompts: list[str], max_tokens: int, seed_val: int) -> list[str]:
+            if not prompts:
+                return []
+            sp = SamplingParams(temperature=0.6, top_p=0.95, max_tokens=max_tokens, seed=seed_val)
+            convs = [[{"role": "user", "content": p}] for p in prompts]
+            outs = llm.chat(convs, sp, chat_template_kwargs={"enable_thinking": True}, use_tqdm=True)
+            return [_clean_writer_reply(o.outputs[0].text) for o in outs]
+    else:
 
-    def build_one_item(task_spec: tuple[int, int, str]) -> None:
-        idx, j, kind_j = task_spec
-        with lock:
-            if stats["approved"] >= args.target_approved or idx not in screen_docs:
-                return
-            sid, doc, ds = screen_docs[idx]
-        iid = f"{sid}i{j:02d}"
-        if (work / "approved" / f"{iid}.json").exists() or (work / "rejected" / f"{iid}.json").exists():
-            return
+        def batch_write(prompts: list[str], max_tokens: int, seed_val: int) -> list[str]:
+            del seed_val
+            if not prompts:
+                return []
 
-        seed = args.seed_base + idx
-        design_txt = serialize(doc)
-        lint_issues = lint(doc, ds)
-        lint_manifest = "\n".join(f"   - {x}" for x in lint_issues) if lint_issues else "   - (none)"
-        extra_rules = V4_WRITER_RULES.format(lint_manifest=lint_manifest)
+            def _one(p: str) -> str:
+                raw = chat(args.writer, [{"role": "user", "content": p}], max_tokens=max_tokens, temperature=0.5, token=tok, timeout=140, retries=2)
+                return _clean_writer_reply(raw)
 
-        try:
-            raw_one = parse_json(
-                ask_writer(
-                    ITEM_PROMPT.format(
-                        spec=spec_text,
-                        conventions=conventions,
-                        check_spec=CHECK_SPEC,
-                        system=SYSTEM_PROMPT,
-                        ds=ds,
-                        sid=sid,
-                        design=design_txt,
-                        k=1,
-                        kinds=kind_j,
-                    )
-                    + "\n"
-                    + extra_rules,
-                    max_tokens=16384,
-                    seed=seed * 100 + j,
-                )
-            )
-        except Exception:  # noqa: BLE001
-            return
-        raw_it = raw_one[0] if isinstance(raw_one, list) and raw_one else raw_one
-        if not isinstance(raw_it, dict):
-            return
-        with lock:
-            stats["proposed"] += 1
-
-        def _gate_and_repair(cand_dict: dict[str, Any], seed_off: int) -> tuple[dict[str, Any], list[str]]:
-            cur_it, cur_errs = validate_item_deterministic(doc, ds, cand_dict)
-            for rep_round in range(2):
-                if not cur_errs:
-                    break
-                try:
-                    rep_raw = parse_json(
-                        ask_writer(
-                            REPAIR_PROMPT.format(
-                                errors="\n".join(cur_errs[:12]),
-                                design=design_txt,
-                                item=json.dumps(cur_it, indent=1),
-                            )
-                            + "\n"
-                            + extra_rules,
-                            max_tokens=16384,
-                            seed=seed * 1000 + j * 20 + seed_off + rep_round,
-                        )
-                    )
-                except Exception:  # noqa: BLE001
-                    break
-                cand_rep = rep_raw[0] if isinstance(rep_raw, list) and rep_raw else rep_raw
-                if isinstance(cand_rep, dict):
-                    cur_it, cur_errs = validate_item_deterministic(doc, ds, cand_rep)
-            return cur_it, cur_errs
-
-        it, errs = _gate_and_repair(raw_it, 0)
-        if errs:
-            return
-        with lock:
-            stats["gated"] += 1
-
-        if not check_geometry_clean(doc, design_txt, [it["reference_patch"]] + list(it.get("alternatives") or [])):
-            return
-        with lock:
-            stats["geo_ok"] += 1
-
-        # Independent cross-family blind review (with up to 1 author revision round on reviewer feedback)
-        verdict, reason = "REJECT", ""
-        for rev_attempt in range(2):
-            try:
-                rev = ask_reviewer(
-                    BLIND_REVIEW_PROMPT.format(
-                        conventions=conventions,
-                        ds=ds,
-                        design=design_txt,
-                        request=it["request"],
-                        kind=it["kind"],
-                        reference_patch=it["reference_patch"],
-                        criteria=json.dumps(it["criteria"]),
-                        checks=json.dumps(it["checks"]),
-                        allowed=json.dumps(it["allowed"]),
-                    )
-                )
-            except Exception:  # noqa: BLE001
-                return
-            verdict = str(rev.get("verdict", "")).strip().upper()
-            reason = str(rev.get("reason", "")).strip()
-            if verdict == "APPROVE" or rev_attempt == 1:
-                break
-            try:
-                rev_fix_raw = parse_json(
-                    ask_writer(
-                        REPAIR_PROMPT.format(
-                            errors=f"Independent reviewer rejected the item: {reason}\nFix the request, reference_patch, criteria, checks, and allowed so the premise is 100% true and unambiguous.",
-                            design=design_txt,
-                            item=json.dumps(it, indent=1),
-                        )
-                        + "\n"
-                        + extra_rules,
-                        max_tokens=16384,
-                        seed=seed * 1000 + j * 20 + 9,
-                    )
-                )
-            except Exception:  # noqa: BLE001
-                break
-            cand_fix = rev_fix_raw[0] if isinstance(rev_fix_raw, list) and rev_fix_raw else rev_fix_raw
-            if not isinstance(cand_fix, dict):
-                break
-            it2, errs2 = _gate_and_repair(cand_fix, 10)
-            if errs2 or not check_geometry_clean(doc, design_txt, [it2["reference_patch"]] + list(it2.get("alternatives") or [])):
-                break
-            it = it2
-
-        it["screen_id"] = sid
-        (work / "proposals" / f"{iid}.json").write_text(json.dumps(it, indent=1))
-        if verdict == "APPROVE":
-            (work / "approved" / f"{iid}.json").write_text(
-                json.dumps({**it, "reviewer": args.reviewer, "review": reason}, indent=1)
-            )
-            with lock:
-                stats["approved"] += 1
-                if stats["approved"] % 10 == 0 or stats["approved"] >= args.target_approved:
-                    print(f"[eval_v4 progress] stats={stats}", flush=True)
-        else:
-            (work / "rejected" / f"{iid}.json").write_text(
-                json.dumps({"reviewer": args.reviewer, "reason": reason}, indent=1)
-            )
-            with lock:
-                stats["rejected_review"] += 1
+            with ThreadPoolExecutor(min(args.workers, len(prompts))) as wp:
+                return list(wp.map(_one, prompts))
 
     try:
-        # Process in waves of 24 screens so we stop generating screens as soon as target_approved is met!
-        wave = 24
+        wave = 32 if args.vllm else 16
+        screen_docs: dict[int, tuple[str, Any, str]] = {}
         for s_start in range(0, args.n_screens, wave):
-            with lock:
-                if stats["approved"] >= args.target_approved:
-                    break
+            if stats["approved"] >= args.target_approved:
+                break
             s_indices = list(range(s_start, min(args.n_screens, s_start + wave)))
-            with ThreadPoolExecutor(args.workers) as pool:
-                list(pool.map(build_one_screen, s_indices))
-            item_tasks: list[tuple[int, int, str]] = []
+
+            # 1. Generate/load wave screens
+            need_scr: list[tuple[int, str, str, Path]] = []
+            for idx in s_indices:
+                sid = f"v4s{idx:03d}"
+                seed = args.seed_base + idx
+                ds = render_design_system(sample_design_system(seed))
+                sname = EVAL_V4_SCREENS[idx % len(EVAL_V4_SCREENS)]
+                dsl_p = work / "screens" / f"{sid}.dsl"
+                (work / "screens" / f"{sid}.json").write_text(json.dumps({"screen": sname, "ds_seed": seed}, indent=1))
+                if dsl_p.exists():
+                    doc_cached, errs_c = validate_screen_doc(dsl_p.read_text().strip())
+                    if not errs_c and doc_cached is not None:
+                        screen_docs[idx] = (sid, doc_cached, ds)
+                        stats["screens_ok"] += 1
+                        continue
+                p_scr = SCREEN_PROMPT.format(system=SYSTEM_PROMPT, screen_spec=screen_spec, screen=sname, ds=ds)
+                need_scr.append((idx, ds, p_scr, dsl_p))
+
+            for scr_att in range(2):
+                if not need_scr:
+                    break
+                scr_outs = batch_write([x[2] for x in need_scr], max_tokens=8192, seed_val=args.seed_base + s_start * 10 + scr_att)
+                still_need: list[tuple[int, str, str, Path]] = []
+                for (idx, ds, p_scr, dsl_p), out_txt in zip(need_scr, scr_outs):
+                    cand_dsl = strip_fences(out_txt).strip()
+                    doc_cand, errs_s = validate_screen_doc(cand_dsl)
+                    if not errs_s and doc_cand is not None:
+                        dsl_p.write_text(cand_dsl + "\n")
+                        screen_docs[idx] = (f"v4s{idx:03d}", doc_cand, ds)
+                        stats["screens_ok"] += 1
+                    else:
+                        fb = "\n\nRejected: " + "; ".join(errs_s[:4]) + ". Fix all issues and reply with DSL lines only."
+                        still_need.append((idx, ds, p_scr + fb, dsl_p))
+                need_scr = still_need
+            stats["screens_fail"] += len(need_scr)
+            print(f"[eval_v4 screens {s_start}..{s_indices[-1]}] ok={stats['screens_ok']} fail={stats['screens_fail']}", flush=True)
+
+            # 2. Generate single-item proposals for all ready screens in this wave
+            pending_items: list[dict[str, Any]] = []
             for idx in s_indices:
                 if idx not in screen_docs:
                     continue
+                sid, doc, ds = screen_docs[idx]
+                design_txt = serialize(doc)
+                li = lint(doc, ds)
+                extra_rules = V4_WRITER_RULES.format(lint_manifest="\n".join(f"   - {x}" for x in li) if li else "   - (none)")
                 rng_s = random.Random(args.seed_base + idx)
                 kinds_s = rng_s.sample(EVAL_V4_KINDS, min(args.items_per_screen, len(EVAL_V4_KINDS)))
                 for j, kj in enumerate(kinds_s):
-                    item_tasks.append((idx, j, kj))
-            with ThreadPoolExecutor(args.workers) as pool:
-                list(pool.map(build_one_item, item_tasks))
-            print(f"[eval_v4 wave {s_start}..{s_indices[-1]}] stats={stats}", flush=True)
+                    iid = f"{sid}i{j:02d}"
+                    if (work / "approved" / f"{iid}.json").exists() or (work / "rejected" / f"{iid}.json").exists():
+                        continue
+                    p_it = (
+                        ITEM_PROMPT.format(
+                            spec=spec_text, conventions=conventions, check_spec=CHECK_SPEC, system=SYSTEM_PROMPT,
+                            ds=ds, sid=sid, design=design_txt, k=1, kinds=kj,
+                        )
+                        + "\n"
+                        + extra_rules
+                    )
+                    pending_items.append({
+                        "iid": iid, "sid": sid, "doc": doc, "ds": ds, "design_txt": design_txt,
+                        "extra_rules": extra_rules, "prompt": p_it, "it": None, "errs": ["uninitialized"],
+                    })
+
+            init_outs = batch_write([x["prompt"] for x in pending_items], max_tokens=8192, seed_val=args.seed_base + 1000 + s_start)
+            for slot, raw_txt in zip(pending_items, init_outs):
+                parsed = parse_json(raw_txt)
+                cand = parsed[0] if isinstance(parsed, list) and parsed else parsed
+                if isinstance(cand, dict):
+                    stats["proposed"] += 1
+                    slot["it"], slot["errs"] = validate_item_deterministic(slot["doc"], slot["ds"], cand)
+
+            for rep_r in range(2):
+                to_rep = [s for s in pending_items if s["it"] is not None and s["errs"]]
+                if not to_rep:
+                    break
+                rep_prompts = [
+                    REPAIR_PROMPT.format(
+                        errors="\n".join(s["errs"][:12]), design=s["design_txt"], item=json.dumps(s["it"], indent=1)
+                    ) + "\n" + s["extra_rules"]
+                    for s in to_rep
+                ]
+                rep_outs = batch_write(rep_prompts, max_tokens=8192, seed_val=args.seed_base + 2000 + s_start * 10 + rep_r)
+                for s, rtxt in zip(to_rep, rep_outs):
+                    pr = parse_json(rtxt)
+                    cr = pr[0] if isinstance(pr, list) and pr else pr
+                    if isinstance(cr, dict):
+                        s["it"], s["errs"] = validate_item_deterministic(s["doc"], s["ds"], cr)
+
+            gated_slots = [s for s in pending_items if s["it"] is not None and not s["errs"]]
+            stats["gated"] += len(gated_slots)
+
+            # 3. 4px Chromium geometry gate
+            geo_slots: list[dict[str, Any]] = []
+            for s in gated_slots:
+                it = s["it"]
+                if check_geometry_clean(s["doc"], s["design_txt"], [it["reference_patch"]] + list(it.get("alternatives") or [])):
+                    geo_slots.append(s)
+            stats["geo_ok"] += len(geo_slots)
+
+            # 4. Independent cross-family blind review (with 1 batched author revision round on reviewer rejections)
+            def _review_slot(s: dict[str, Any]) -> tuple[str, str]:
+                it = s["it"]
+                rev = ask_reviewer(
+                    BLIND_REVIEW_PROMPT.format(
+                        conventions=conventions, ds=s["ds"], design=s["design_txt"], request=it["request"],
+                        kind=it["kind"], reference_patch=it["reference_patch"], criteria=json.dumps(it["criteria"]),
+                        checks=json.dumps(it["checks"]), allowed=json.dumps(it["allowed"]),
+                    )
+                )
+                return str(rev.get("verdict", "")).strip().upper(), str(rev.get("reason", "")).strip()
+
+            with ThreadPoolExecutor(min(args.workers, max(1, len(geo_slots)))) as rpool:
+                verdicts = list(rpool.map(_review_slot, geo_slots))
+
+            rej_slots: list[tuple[dict[str, Any], str]] = []
+            for s, (verd, reas) in zip(geo_slots, verdicts):
+                it = s["it"]
+                it["screen_id"] = s["sid"]
+                (work / "proposals" / f"{s['iid']}.json").write_text(json.dumps(it, indent=1))
+                if verd == "APPROVE":
+                    (work / "approved" / f"{s['iid']}.json").write_text(
+                        json.dumps({**it, "reviewer": args.reviewer, "review": reas}, indent=1)
+                    )
+                    stats["approved"] += 1
+                else:
+                    rej_slots.append((s, reas))
+
+            if rej_slots and stats["approved"] < args.target_approved:
+                fix_prompts = [
+                    REPAIR_PROMPT.format(
+                        errors=f"Independent reviewer rejected the item: {reas}\nFix the request, reference_patch, criteria, checks, and allowed so the premise is 100% true and unambiguous.",
+                        design=s["design_txt"], item=json.dumps(s["it"], indent=1),
+                    ) + "\n" + s["extra_rules"]
+                    for s, reas in rej_slots
+                ]
+                fix_outs = batch_write(fix_prompts, max_tokens=8192, seed_val=args.seed_base + 5000 + s_start)
+                re_review: list[dict[str, Any]] = []
+                orig_reas: dict[str, str] = {}
+                for (s, reas), ftxt in zip(rej_slots, fix_outs):
+                    orig_reas[s["iid"]] = reas
+                    pf = parse_json(ftxt)
+                    cf = pf[0] if isinstance(pf, list) and pf else pf
+                    if not isinstance(cf, dict):
+                        continue
+                    it2, errs2 = validate_item_deterministic(s["doc"], s["ds"], cf)
+                    if not errs2 and check_geometry_clean(s["doc"], s["design_txt"], [it2["reference_patch"]] + list(it2.get("alternatives") or [])):
+                        s["it"] = it2
+                        re_review.append(s)
+                if re_review:
+                    with ThreadPoolExecutor(min(args.workers, len(re_review))) as rpool2:
+                        verdicts2 = list(rpool2.map(_review_slot, re_review))
+                    approved_retry_iids: set[str] = set()
+                    for s, (verd2, reas2) in zip(re_review, verdicts2):
+                        if verd2 == "APPROVE":
+                            it2 = s["it"]
+                            it2["screen_id"] = s["sid"]
+                            (work / "proposals" / f"{s['iid']}.json").write_text(json.dumps(it2, indent=1))
+                            (work / "approved" / f"{s['iid']}.json").write_text(
+                                json.dumps({**it2, "reviewer": args.reviewer, "review": reas2}, indent=1)
+                            )
+                            stats["approved"] += 1
+                            approved_retry_iids.add(s["iid"])
+                        else:
+                            orig_reas[s["iid"]] = reas2
+                    for s, _ in rej_slots:
+                        if s["iid"] not in approved_retry_iids:
+                            (work / "rejected" / f"{s['iid']}.json").write_text(
+                                json.dumps({"reviewer": args.reviewer, "reason": orig_reas[s["iid"]]}, indent=1)
+                            )
+                            stats["rejected_review"] += 1
+                else:
+                    for s, reas in rej_slots:
+                        (work / "rejected" / f"{s['iid']}.json").write_text(
+                            json.dumps({"reviewer": args.reviewer, "reason": reas}, indent=1)
+                        )
+                        stats["rejected_review"] += 1
+
+            print(f"[eval_v4 wave {s_start}..{s_indices[-1]} done] stats={stats}", flush=True)
     finally:
         geo_pool.submit(_close_geo).result()
         geo_pool.shutdown(wait=False)
@@ -641,14 +642,25 @@ def main() -> None:
                 path_in_repo=f"code/{d}",
                 ignore_patterns=["__pycache__/*", "*.pyc"],
             )
+        api.upload_file(
+            path_or_fileobj=str(out_path),
+            path_in_repo="eval_v4.jsonl",
+            repo_id=args.push,
+            repo_type="dataset",
+        )
         api.upload_folder(
             repo_id=args.push,
             repo_type="dataset",
             folder_path=str(work),
             path_in_repo="raw_work",
         )
-        print(f"Pushed {len(rows)} rows + code/ + raw_work/ -> {args.push}", flush=True)
+        print(f"Pushed {len(rows)} rows + eval_v4.jsonl + code/ + raw_work/ -> {args.push}", flush=True)
+
+    if args.vllm:
+        sys.stdout.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":
     main()
+
