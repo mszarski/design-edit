@@ -1362,3 +1362,24 @@ def test_v18_syntax_cascade_gguf_and_pattern_copy(tmp_path):
     assert 'justify=between' in canonicalize_screen_dsl(messy_screen)
 
 
+
+
+def test_canonicalize_v4_checks_equivalent_rewrites():
+    import sys as _sys
+    from pathlib import Path as _P
+    _sys.path.insert(0, str(_P(__file__).resolve().parents[1] / "scripts"))
+    from build_eval_v4 import canonicalize_v4_checks
+
+    checks = [
+        {"node": "n5", "prop": "fill", "eq": "#FFF"},
+        {"all": [{"node": "n5", "changed": True}, {"node": "n7", "unchanged": True}]},
+        {"new_node": {"parent": "n2", "type": "text", "after": "n3"}},
+        {"node": "n9", "changed": True},
+    ]
+    out, allowed = canonicalize_v4_checks(checks, ["n5", "n7", "n9"])
+    assert {"node": "n5", "prop": "fill", "eq": "#FFF"} in out
+    assert {"node": "n5", "changed": True} not in out  # implied by the prop check on n5
+    assert {"node": "n9", "changed": True} in out  # no stricter check: left for the gate to flag
+    assert all(c.get("node") != "n7" for c in out) and "n7" not in allowed  # keep-out now enforces it
+    nn = next(c for c in out if "new_node" in c)
+    assert nn["after"] == "n3" and "after" not in nn["new_node"]

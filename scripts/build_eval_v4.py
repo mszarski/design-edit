@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import sys
 import threading
 from typing import Any
@@ -103,7 +104,53 @@ V4_WRITER_RULES = """
    - If writing `system_audit`: if the request audits the whole screen, `reference_patch` and `checks` MUST address EVERY
      off-system node listed above; if you scope the request to one specific container (e.g. "in the Sidebar only"),
      address EVERY off-system node inside that container and nothing outside it.
+5. Check grammar is strict. A `node` check MUST have `prop` + an operator (e.g. {{"node": "n5", "prop": "fill", "eq": "#FFF"}})
+   or `parent`. NEVER write {{"node": "n5", "unchanged": true}} — to keep an existing node untouched simply leave its id
+   OUT of `allowed` (keep-out already enforces props, children order and existence). `after`/`before` belong at the top
+   level of a `new_node` check, never inside the `new_node` object and never on `all`/`any`. No `where`, `parent` on
+   `order`, `*` wildcards, or other invented keys. Every element of `all`/`any` must itself be a check object.
 """
+
+
+def canonicalize_v4_checks(checks: Any, allowed: Any) -> tuple[Any, Any]:
+    """Exactly-equivalent rewrites of common writer check slips (never changes what passes):
+
+    * top-level ``{"all": [...]}`` is a conjunction, so it is flattened into separate top-level checks;
+    * top-level ``{"node": X, "unchanged": true}`` (no prop) means "X untouched", which keep-out already enforces once X
+      is removed from ``allowed`` — so the check is dropped and X removed from ``allowed``;
+    * ``after``/``before`` written inside the ``new_node`` object are moved to the check's top level.
+    """
+    if not isinstance(checks, list):
+        return checks, allowed
+    allowed_l = list(allowed) if isinstance(allowed, list) else allowed
+    flat: list[Any] = []
+    for c in checks:
+        if isinstance(c, dict) and set(c) == {"all"} and isinstance(c["all"], list) and c["all"]:
+            flat.extend(c["all"])
+        else:
+            flat.append(c)
+    out: list[Any] = []
+    for c in flat:
+        if isinstance(c, dict) and set(c) == {"node", "unchanged"} and c["unchanged"] is True and isinstance(c["node"], str):
+            if isinstance(allowed_l, list):
+                allowed_l = [a for a in allowed_l if a != c["node"]]
+                continue
+        if isinstance(c, dict) and isinstance(c.get("new_node"), dict):
+            nn = dict(c["new_node"])
+            c = dict(c)
+            for k in ("after", "before"):
+                if k in nn and k not in c:
+                    c[k] = nn.pop(k)
+            c["new_node"] = nn
+        out.append(c)
+    # {"node": X, "changed": true} without prop is implied by any prop check on X that requires a new value; drop it
+    # only when such a stricter check exists (otherwise leave it for the gate/repair loop to flag).
+    prop_nodes = {c["node"] for c in out if isinstance(c, dict) and "node" in c and "prop" in c
+                  and any(op in c for op in ("eq", "in", "changed"))}
+    out = [c for c in out if not (isinstance(c, dict) and set(c) == {"node", "changed"} and c["changed"] is True
+                                  and c["node"] in prop_nodes)]
+    return out, allowed_l
+
 
 BLIND_REVIEW_PROMPT = """You are an independent benchmark reviewer auditing a proposed UI-design editing test item
 against the grading conventions below. Reject ANY item that:
@@ -133,6 +180,46 @@ Allowed touched existing nodes: {allowed}
 
 Reply with a single JSON object only:
 {{"verdict": "APPROVE" or "REJECT", "reason": "<brief 1-sentence justification>"}}"""
+
+EVIDENCE_REVIEW_PROMPT = """You are an independent benchmark reviewer auditing a proposed UI-design editing test item.
+The item has ALREADY passed an automatic gate proving: the reference patch applies, stays inside the design language,
+passes every check, the unedited screen fails at least one check, and nothing outside `allowed` changes.
+Your job is to catch the defects that gate cannot see. Work from the screen DSL, verify every claim against it by node
+id, and REJECT only when you can point to one of these CONCRETE defects:
+  A. FALSE PREMISE: the request names an element, label, or state that no node in the screen has (search `text=` and
+     `name=` values before claiming this), or asks for something that is already true for every targeted node.
+  B. WRONG REFERENCE: the reference patch does not do what the request asks, does it to the wrong element, or makes a
+     change the request does not call for.
+  C. UNFAIR CHECKS: a check requires a specific value or structure the request does not imply and that an equally
+     reasonable designer would not choose (e.g. an exact unrequested pixel size for "make it bigger").
+  D. GENUINE AMBIGUITY: the request has two clearly different readings that would need DIFFERENT edits, and the checks
+     accept only one of them.
+Subjective quibbles, stylistic preferences, or "could also update X" when the request does not ask for X are NOT
+defects. If you cannot cite a node id and the exact defect, APPROVE.
+
+=== CONVENTIONS ===
+{conventions}
+
+=== DESIGN SYSTEM ===
+{ds}
+
+=== SCREEN BEFORE ===
+{design}
+
+=== PROPOSED ITEM ===
+Request: {request}
+Kind: {kind}
+Reference patch:
+{reference_patch}
+Criteria: {criteria}
+Checks: {checks}
+Allowed touched existing nodes: {allowed}
+
+Reply with a single JSON object only:
+{{"verdict": "APPROVE" or "REJECT", "defect": "A"|"B"|"C"|"D"|null, "reason": "<1 sentence citing node ids>"}}"""
+
+REVIEW_PROMPTS = {"strict": BLIND_REVIEW_PROMPT, "evidence": EVIDENCE_REVIEW_PROMPT}
+REVIEW_MAX_TOKENS = 4096  # leaves room for reasoning reviewers; answer is parsed with split_reasoning()
 
 
 _PROP_ALIASES = {
@@ -329,6 +416,7 @@ def validate_item_deterministic(doc: Any, ds: str, item: dict[str, Any]) -> tupl
         errs.append("contains subjective judge check; eval_v4 requires 100% deterministic checks")
         return it, errs
     checks = text_or_name(json.loads(cleaned_checks_str))
+    checks, it["allowed"] = canonicalize_v4_checks(checks, it["allowed"])
     it["checks"] = checks
 
     before = serialize(doc)
@@ -423,7 +511,9 @@ def main() -> None:
     ap.add_argument("--no-writer-think", action="store_true", help="Disable writer chain-of-thought (e.g. for fast MoE Instruct checkpoints)")
     ap.add_argument("--push-each-wave", action="store_true", help="Checkpoint eval_v4.jsonl + raw_work/ to --push after every wave")
     ap.add_argument("--writer", default="Qwen/Qwen3-32B")
-    ap.add_argument("--reviewer", default="deepseek-ai/DeepSeek-V3.2")
+    ap.add_argument("--reviewer", default="openai/gpt-oss-120b")
+    ap.add_argument("--review-prompt", default="evidence", choices=sorted(REVIEW_PROMPTS),
+                    help="Reviewer prompt; chosen by scripts/calibrate_v4_reviewer.py on eval_v3 dev (strict rejected 29/30 known-good items)")
     ap.add_argument("--workers", type=int, default=16)
     args = ap.parse_args()
 
@@ -545,10 +635,10 @@ def main() -> None:
         raw = chat(
             args.reviewer,
             [{"role": "user", "content": prompt}],
-            max_tokens=512,
+            max_tokens=REVIEW_MAX_TOKENS,
             temperature=0.0,
             token=tok,
-            timeout=90,
+            timeout=240,
             retries=3,
         )
         parsed = parse_json(_clean_writer_reply(raw))
@@ -686,6 +776,15 @@ def main() -> None:
 
             gated_slots = [s for s in pending_items if s["it"] is not None and not s["errs"]]
             stats["gated"] += len(gated_slots)
+            gate_hist: Counter[str] = Counter()
+            for s in pending_items:
+                if s["errs"]:
+                    for e in s["errs"]:
+                        gate_hist[re.sub(r"\d+|'[^']*'|\"[^\"]*\"", "#", e)[:90]] += 1
+                    (work / "proposals" / f"{s['iid']}.gatefail.json").write_text(
+                        json.dumps({"errs": s["errs"], "item": s["it"]}, indent=1, default=str)
+                    )
+            print(f"[eval_v4 gate {s_start}] passed={len(gated_slots)}/{len(pending_items)} top_errs={gate_hist.most_common(8)}", flush=True)
 
             # 3. 4px Chromium geometry gate
             geo_slots: list[dict[str, Any]] = []
@@ -699,7 +798,7 @@ def main() -> None:
             def _review_slot(s: dict[str, Any]) -> tuple[str, str]:
                 it = s["it"]
                 rev = ask_reviewer(
-                    BLIND_REVIEW_PROMPT.format(
+                    REVIEW_PROMPTS[args.review_prompt].format(
                         conventions=conventions, ds=s["ds"], design=s["design_txt"], request=it["request"],
                         kind=it["kind"], reference_patch=it["reference_patch"], criteria=json.dumps(it["criteria"]),
                         checks=json.dumps(it["checks"]), allowed=json.dumps(it["allowed"]),
