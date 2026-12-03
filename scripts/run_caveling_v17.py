@@ -505,9 +505,9 @@ python3 /tmp/repo/code/scripts/train_grpo.py \\
   --vllm-server --vision --max-image-width 1440 --reward checks --geometry \\
   --uncovered-penalty 0.10 --keep-out-penalty 0.25 --turn2-keep-out-penalty 0.35 \\
   --soft-max-tokens 2560 --overlong-penalty 0.15 \\
-  --lr 1.5e-5 --beta 0.005 --lora-r 32 \\
+  --lr 1.2e-5 --beta 0.0 --lora-r 32 \\
   --num-generations 8 --batch-size 1 --grad-accum 32 \\
-  --max-completion-length 5120 --max-model-len 14336 \\
+  --max-completion-length 4096 --max-model-len 14336 \\
   --max-steps 15 --save-steps 5 --logging-steps 1 \\
   --adapter-only --report-to none
 """,
@@ -578,7 +578,7 @@ python3 /tmp/repo/code/scripts/train_grpo.py \\
   --soft-max-tokens 2560 --overlong-penalty 0.15 \\
   --lr 1.2e-5 --beta 0.0 --lora-r 32 \\
   --num-generations 8 --batch-size 1 --grad-accum 32 \\
-  --max-completion-length 5120 --max-model-len 14336 \\
+  --max-completion-length 4096 --max-model-len 14336 \\
   --max-steps 15 --save-steps 5 --logging-steps 1 \\
   --adapter-only --report-to none
 """,
