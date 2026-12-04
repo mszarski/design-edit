@@ -445,9 +445,21 @@ def validate_item_deterministic(doc: Any, ds: str, item: dict[str, Any]) -> tupl
         errs += check_problems(c, f"check {k}")
     errs += id_and_text_problems(checks or [], doc, it.get("request", ""))
 
-    alts = it.get("alternatives") or []
+    raw_alts = [a for a in (it.get("alternatives") or []) if isinstance(a, str) and a.strip()]
+    # Alternatives that don't apply / leave the language / change nothing are writer slips, not evidence about the
+    # checks: drop them. Alternatives that apply cleanly but FAIL the checks stay hard errors (over-specified checks).
+    alts: list[str] = []
+    for a in raw_alts:
+        try:
+            aft_a = apply_patch(parse(before), strip_fences(a))
+        except Exception:  # noqa: BLE001
+            continue
+        if dsl_violations(parse(before), aft_a) or serialize(aft_a) == before:
+            continue
+        alts.append(a)
+    it["alternatives"] = alts
     if not alts and not str(it.get("notes", "")).startswith("SINGLE:"):
-        errs.append("give at least one alternative valid answer (or notes 'SINGLE: ...')")
+        errs.append("give at least one alternative valid answer that applies and changes the design (or notes 'SINGLE: ...')")
 
     for name, patch in [("reference", it["reference_patch"])] + [(f"alternative {k}", a) for k, a in enumerate(alts)]:
         try:
