@@ -1383,3 +1383,22 @@ def test_canonicalize_v4_checks_equivalent_rewrites():
     assert all(c.get("node") != "n7" for c in out) and "n7" not in allowed  # keep-out now enforces it
     nn = next(c for c in out if "new_node" in c)
     assert nn["after"] == "n3" and "after" not in nn["new_node"]
+
+
+def test_eval_v4_list_patch_is_joined():
+    import sys as _sys
+    from pathlib import Path as _P
+    _sys.path.insert(0, str(_P(__file__).resolve().parents[1] / "scripts"))
+    from build_eval_v4 import validate_item_deterministic
+    from design_edit.schema import parse
+
+    doc = parse("frame#n1 layout=col gap=8\n  text#n2 text=\"Hi\" size=14\n  text#n3 text=\"There\" size=14")
+    item = {"kind": "goal", "request": "Make Hi bigger", "reference_patch": ["set n2 size=20"],
+            "criteria": ["Nothing unrelated to the request changes."],
+            "checks": [{"node": "n2", "prop": "size", "ge": 18}], "allowed": ["n2"],
+            "traps": [{"patch": ["set n3 size=20"]}], "notes": "SINGLE: only one target"}
+    it, errs = validate_item_deterministic(doc, "", item)
+    assert isinstance(it["reference_patch"], str) and "set n2 size=20" in it["reference_patch"]
+    assert not any("does not apply" in e for e in errs), errs
+    it2, errs2 = validate_item_deterministic(doc, "", {k: v for k, v in item.items() if k != "reference_patch"})
+    assert "missing reference_patch" in errs2

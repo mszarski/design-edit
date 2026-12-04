@@ -394,6 +394,22 @@ def validate_screen_doc(text: str) -> tuple[Any, list[str]]:
 def validate_item_deterministic(doc: Any, ds: str, item: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """Run deterministic eval_v3/tool.py gate + Rule-3 text_or_name + zero-judge enforcement."""
     it = canonicalize_item(dict(item))
+
+    def _as_patch_text(p: Any) -> Any:
+        # Writers sometimes emit a patch as a JSON list of lines (or {"patch": ...}); joining is the identical patch.
+        if isinstance(p, dict) and "patch" in p:
+            p = p["patch"]
+        if isinstance(p, list) and all(isinstance(x, str) for x in p):
+            return "\n".join(p)
+        return p
+
+    if "reference_patch" in it:
+        it["reference_patch"] = _as_patch_text(it["reference_patch"])
+    if isinstance(it.get("alternatives"), list):
+        it["alternatives"] = [_as_patch_text(a) for a in it["alternatives"]]
+    for t in it.get("traps") or []:
+        if isinstance(t, dict):
+            t["patch"] = _as_patch_text(t.get("patch"))
     if isinstance(it.get("reference_patch"), str):
         it["reference_patch"] = normalize_patch_syntax(strip_fences(it["reference_patch"]).strip())
     it["alternatives"] = [

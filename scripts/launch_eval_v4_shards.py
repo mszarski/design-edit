@@ -50,7 +50,8 @@ def main() -> None:
                           path_in_repo=f"code/{d}", ignore_patterns=["__pycache__/*", "*.pyc"])
     sha = api.dataset_info(args.code_repo).sha
 
-    state: dict[str, str] = {}
+    st_path = ROOT / args.state
+    state: dict[str, str] = json.loads(st_path.read_text()) if st_path.exists() else {}
     want = set(args.shards.split(","))
     for name, writer, seed_base, prefix in SHARDS:
         if name not in want:
@@ -71,7 +72,7 @@ python3 -u /tmp/repo/code/scripts/build_eval_v4.py \\
                       token=tok)
         state[f"shard{name}"] = job.id
         print(f"shard{name}: {job.id} writer={writer} seed_base={seed_base} code@{sha[:8]}", flush=True)
-    state["code_sha"] = sha
+    state[f"code_sha_{''.join(sorted(want))}"] = sha
     (ROOT / args.state).write_text(json.dumps(state, indent=1))
 
 
