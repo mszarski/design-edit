@@ -205,6 +205,7 @@ def main() -> None:
     ap.add_argument("--prefix", default="design-edit-caveling-v18")
     ap.add_argument("--out-dir", default="/tmp/caveling_gguf_out")
     ap.add_argument("--output-repo", default=None)
+    ap.add_argument("--card-repo", default=None, help="Hub repo id for card base_model when --safetensors-repo is a local dir")
     ap.add_argument("--public", action="store_true")
     ap.add_argument("--no-upload", action="store_true")
     args = ap.parse_args()
@@ -235,7 +236,7 @@ def main() -> None:
     repo_label = args.output_repo or args.prefix
     (out_dir / "README.md").write_text(
         GGUF_CARD_TEMPLATE.format(
-            safetensors_repo=args.safetensors_repo,
+            safetensors_repo=args.card_repo or args.safetensors_repo,
             output_repo=repo_label,
             gguf_base=args.gguf_base,
             prefix=args.prefix,
