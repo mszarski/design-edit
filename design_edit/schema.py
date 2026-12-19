@@ -218,7 +218,7 @@ def parse(text: str) -> Node:
 # ---------------------------------------------------------------------------
 
 _CHANNEL_TOKENS = re.compile(
-    r"<\|(?:message(?:_(?:user|model|system|tool))?|content_(?:text|thinking|image|xml|model_end_sampling|tool_error|invoke_tool_(?:json|text))|end_message|begin_of_text|endoftext|eot|end|start|channel|return|call)\|>|<turn\|>|<\|turn>[a-z]*\n?|<(?:eos|bos|pad)>"
+    r"<\|(?:message(?:_(?:user|model|system|tool))?|content_(?:text|thinking|image|xml|model_end_sampling|tool_error|invoke_tool_(?:json|text))|end_message|begin_of_text|endoftext|eot|eom|end|start|channel|return|call)\|>|<turn\|>|<\|turn>[a-z]*\n?|<(?:eos|bos|pad)>"
 )
 
 
@@ -278,6 +278,11 @@ def split_reasoning(
         return think_part, strip_fences(ans_part.split("<|end_message|>", 1)[0])
     if "<|content_thinking|>" in text:
         return text.rsplit("<|content_thinking|>", 1)[-1].strip(), ""
+    if "to=user" in text or "to=self" in text:  # Muse-Glimmer: to=self reasoning, answer after the last to=user
+        head = text.rpartition("to=user")[0] if "to=user" in text else text
+        head = re.sub(r"(?:<\|start\|>)?assistant\s*$", "", head.split("to=self", 1)[-1].rstrip())
+        think_part = _CHANNEL_TOKENS.sub("\n", head).strip()
+        return think_part, (strip_fences(text) if "to=user" in text else "")
     if require_closed_think:
         return text.removeprefix("thought").strip(), ""
     return "", strip_fences(text)
@@ -301,6 +306,10 @@ def strip_fences(text: str, *, require_closed_think: bool = False) -> str:
         text = text.rsplit("<|content_text|>", 1)[1].split("<|end_message|>", 1)[0]
     elif "<|content_thinking|>" in text:
         return ""  # reasoning ran out of tokens before an answer
+    elif "to=user" in text:
+        pass  # Muse-Glimmer channel format: the answer follows the last to=user header (below)
+    elif "to=self" in text:
+        return ""  # Muse-Glimmer reasoning ran out of tokens before a to=user answer
     elif require_closed_think:
         return ""  # thinking was enabled (e.g. Qwen opens <think> in prompt) and never closed
     if "to=user" in text:

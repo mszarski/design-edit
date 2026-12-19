@@ -131,6 +131,19 @@ def test_patch_extraction_from_channel_format():
         assert schema.find(schema.apply_patch(doc, raw), "n2")["props"]["size"] == 20, raw
 
 
+def test_glimmer15_reasoning_split_with_special_tokens():
+    raw = (" to=self<|message|>make the title bigger; assistant notes<|eom|>"
+           "<|start|>assistant to=user<|message|>set n2 size=20\nset n2 weight=700<|eot|>")
+    for rct in (False, True):
+        assert schema.strip_fences(raw, require_closed_think=rct) == "set n2 size=20\nset n2 weight=700"
+    think, ans = schema.split_reasoning(raw, require_closed_think=True)
+    assert think == "make the title bigger; assistant notes"
+    assert ans == "set n2 size=20\nset n2 weight=700"
+    truncated = " to=self<|message|>still thinking about the"
+    assert schema.strip_fences(truncated) == ""
+    assert schema.split_reasoning(truncated) == ("still thinking about the", "")
+
+
 def test_placement_violations():
     from design_edit.rewards import placement_violations
     before = schema.parse('frame#n1 "List" layout=col\n  text#n2 "Alpha" text="Alpha" size=14\n'

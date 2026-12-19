@@ -20,11 +20,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 SHARDS = [
-    # name, writer, seed_base, prefix
-    ("A", "Qwen/Qwen3-32B", 80_000, "v4a"),
-    ("B", "Qwen/Qwen3-32B", 80_500, "v4b"),
-    ("C", "Qwen/Qwen3-30B-A3B-Instruct-2507", 81_000, "v4c"),
-    ("D", "Qwen/Qwen3-30B-A3B-Instruct-2507", 81_500, "v4d"),
+    # name, writer, seed_base, prefix, mode ("vllm" = seed-pinned local GPU writer, "router" = HF router writer on CPU
+    # with per-prompt seeds and every raw reply logged to raw_work/writer_log.jsonl)
+    ("A", "Qwen/Qwen3-32B", 80_000, "v4a", "vllm"),
+    ("B", "Qwen/Qwen3-32B", 80_500, "v4b", "vllm"),
+    ("C", "Qwen/Qwen3-30B-A3B-Instruct-2507", 81_000, "v4c", "vllm"),
+    ("D", "Qwen/Qwen3-30B-A3B-Instruct-2507", 81_500, "v4d", "vllm"),
+    # A-D yielded ~108 approved (MoE ~1/wave). E-F: stronger open-weight writer via the router (no Meta/Gemma family).
+    ("E", "deepseek-ai/DeepSeek-V3.2", 82_000, "v4e", "router"),
+    ("F", "deepseek-ai/DeepSeek-V3.2", 82_500, "v4f", "router"),
 ]
 
 
@@ -53,7 +57,7 @@ def main() -> None:
     st_path = ROOT / args.state
     state: dict[str, str] = json.loads(st_path.read_text()) if st_path.exists() else {}
     want = set(args.shards.split(","))
-    for name, writer, seed_base, prefix in SHARDS:
+    for name, writer, seed_base, prefix, mode in SHARDS:
         if name not in want:
             continue
         cmd = f"""set -euo pipefail
@@ -61,14 +65,14 @@ uv pip install --system -q "datasets>=3.0" "huggingface_hub>=0.34" playwright
 python3 -m playwright install --with-deps chromium
 python3 -c 'from huggingface_hub import snapshot_download; snapshot_download("{args.code_repo}", repo_type="dataset", revision="{sha}", allow_patterns=["code/**"], local_dir="/tmp/repo")'
 python3 -u /tmp/repo/code/scripts/build_eval_v4.py \\
-  --vllm --writer {writer} --no-writer-think --push-each-wave \\
+  {"--vllm --no-writer-think" if mode == "vllm" else ""} --writer {writer} --push-each-wave \\
   --reviewer {args.reviewer} --review-prompt {args.review_prompt} \\
   --n-screens {args.n_screens} --items-per-screen 6 --target-approved {args.target_approved} \\
   --seed-base {seed_base} --screen-prefix {prefix} \\
   --work /tmp/eval_v4_work --out /tmp/eval_v4.jsonl --push mszarski/design-edits-eval-v4-shard{name}
 """
-        job = run_job(image="vllm/vllm-openai:nightly", command=["bash", "-lc", cmd], flavor="rtx-pro-6000",
-                      secrets={"HF_TOKEN": tok}, timeout=args.timeout, labels={"name": f"eval-v4-shard{name}-v2"},
+        job = run_job(image="vllm/vllm-openai:nightly", command=["bash", "-lc", cmd], flavor="rtx-pro-6000" if mode == "vllm" else "cpu-upgrade",
+                      secrets={"HF_TOKEN": tok}, timeout=args.timeout, labels={"name": f"eval-v4-shard{name}-v2", "writer": writer.split("/")[-1][:60]},
                       token=tok)
         state[f"shard{name}"] = job.id
         print(f"shard{name}: {job.id} writer={writer} seed_base={seed_base} code@{sha[:8]}", flush=True)

@@ -524,6 +524,15 @@ def assign_splits_v4(rows: list[dict[str, Any]], test_share: float = 0.72) -> li
     return rows
 
 
+# Shards A-D (seed bases 80000-81500) predate the per-item "writer" field; their screen prefix identifies the writer.
+LEGACY_SHARD_WRITERS = {
+    "v4a": "Qwen/Qwen3-32B",
+    "v4b": "Qwen/Qwen3-32B",
+    "v4c": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+    "v4d": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", default="data/eval_v4_work")
@@ -549,7 +558,9 @@ def main() -> None:
     w_fam = args.writer.split("/")[0].lower()
     r_fam = args.reviewer.split("/")[0].lower()
     assert w_fam != r_fam, f"Writer ({args.writer}) and reviewer ({args.reviewer}) must come from disjoint model families!"
-    for forbidden in ("google", "gemma", "caveman", "inkling", "caveling", "thinkingmachines"):
+    # meta-models / muse: Muse-Glimmer 1.5 is a candidate v19 base, so Meta models may not author/vet eval_v4 either.
+    for forbidden in ("google", "gemma", "caveman", "inkling", "caveling", "thinkingmachines",
+                      "meta-models", "meta-llama", "facebook", "muse"):
         assert forbidden not in args.writer.lower() and forbidden not in args.reviewer.lower(), (
             f"Evaluated model family {forbidden!r} must never write or vet eval_v4!"
         )
@@ -576,6 +587,8 @@ def main() -> None:
                 if not line.strip():
                     continue
                 r = json.loads(line)
+                if not r.get("writer"):
+                    r["writer"] = LEGACY_SHARD_WRITERS.get(str(r.get("screen_id", ""))[:3], "")
                 if r["item_id"] not in seen_ids:
                     seen_ids.add(r["item_id"])
                     merged_rows.append(r)
@@ -689,18 +702,27 @@ def main() -> None:
             outs = llm.chat(convs, sp, use_tqdm=True, **tk_kw)
             return [_clean_writer_reply(o.outputs[0].text, require_closed=use_tk) for o in outs]
     else:
+        import threading
+
+        log_lock = threading.Lock()
 
         def batch_write(prompts: list[str], max_tokens: int, seed_val: int, *, enable_thinking: bool = True) -> list[str]:
-            del seed_val, enable_thinking
+            del enable_thinking
             if not prompts:
                 return []
 
-            def _one(p: str) -> str:
-                raw = chat(args.writer, [{"role": "user", "content": p}], max_tokens=max_tokens, temperature=0.5, token=tok, timeout=140, retries=2)
+            def _one(k_p: tuple[int, str]) -> str:
+                k, p = k_p
+                seed_k = seed_val * 1000 + k
+                raw = chat(args.writer, [{"role": "user", "content": p}], max_tokens=max_tokens, temperature=0.6,
+                           token=tok, timeout=300, retries=3, extra={"seed": seed_k, "top_p": 0.95})
+                with log_lock, open(work / "writer_log.jsonl", "a") as lf:
+                    lf.write(json.dumps({"writer": args.writer, "seed": seed_k,
+                                         "prompt_sha256": hashlib.sha256(p.encode()).hexdigest(), "reply": raw}) + "\n")
                 return _clean_writer_reply(raw)
 
             with ThreadPoolExecutor(min(args.workers, len(prompts))) as wp:
-                return list(wp.map(_one, prompts))
+                return list(wp.map(_one, enumerate(prompts)))
 
     try:
         wave = 28 if args.vllm else 16
@@ -844,7 +866,7 @@ def main() -> None:
                 (work / "proposals" / f"{s['iid']}.json").write_text(json.dumps(it, indent=1))
                 if verd == "APPROVE":
                     (work / "approved" / f"{s['iid']}.json").write_text(
-                        json.dumps({**it, "reviewer": args.reviewer, "review": reas}, indent=1)
+                        json.dumps({**it, "writer": args.writer, "reviewer": args.reviewer, "review": reas}, indent=1)
                     )
                     stats["approved"] += 1
                 else:
@@ -881,7 +903,7 @@ def main() -> None:
                             it2["screen_id"] = s["sid"]
                             (work / "proposals" / f"{s['iid']}.json").write_text(json.dumps(it2, indent=1))
                             (work / "approved" / f"{s['iid']}.json").write_text(
-                                json.dumps({**it2, "reviewer": args.reviewer, "review": reas2}, indent=1)
+                                json.dumps({**it2, "writer": args.writer, "reviewer": args.reviewer, "review": reas2}, indent=1)
                             )
                             stats["approved"] += 1
                             approved_retry_iids.add(s["iid"])
@@ -920,7 +942,7 @@ def main() -> None:
                         "screen_id": pw["screen_id"], "item_id": f_w.stem, "checks": json.dumps(pw["checks"]),
                         "allowed": json.dumps(pw["allowed"]), "alternatives": json.dumps(pw.get("alternatives", [])),
                         "traps": json.dumps(pw.get("traps", [])), "notes": pw.get("notes", ""),
-                        "review": f"[{pw.get('reviewer', args.reviewer)}] {pw.get('review', '')}",
+                        "review": f"[{pw.get('reviewer', args.reviewer)}] {pw.get('review', '')}", "writer": pw.get("writer", ""),
                     })
                 w_rows = assign_splits_v4(w_rows, test_share=0.72)
                 w_out = ROOT / args.out
@@ -968,6 +990,7 @@ def main() -> None:
             "traps": json.dumps(p.get("traps", [])),
             "notes": p.get("notes", ""),
             "review": f"[{p.get('reviewer', args.reviewer)}] {p.get('review', '')}",
+            "writer": p.get("writer", ""),
         })
 
     rows = assign_splits_v4(rows, test_share=0.72)
