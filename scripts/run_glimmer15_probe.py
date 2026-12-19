@@ -201,7 +201,7 @@ def main() -> None:
   --model {LOCAL_MODEL} --template-kwargs '{TKW}' --vllm --batch 4 --max-new-tokens 12288 --max-model-len 24576 \\
   --revise-rounds 1 --review-image --review-geometry
 """
-        state["smoke_job"] = launch("glimmer15-smoke", "rtx-pro-6000", "1h30m", smoke)
+        state["smoke_job"] = launch("glimmer15-smoke", "rtx-pro-6000", "90m", smoke)
         save()
     if args.smoke_only:
         return
