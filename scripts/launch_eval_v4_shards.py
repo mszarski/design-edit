@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,7 +73,7 @@ python3 -u /tmp/repo/code/scripts/build_eval_v4.py \\
   --work /tmp/eval_v4_work --out /tmp/eval_v4.jsonl --push mszarski/design-edits-eval-v4-shard{name}
 """
         job = run_job(image="vllm/vllm-openai:nightly", command=["bash", "-lc", cmd], flavor="rtx-pro-6000" if mode == "vllm" else "cpu-upgrade",
-                      secrets={"HF_TOKEN": tok}, timeout=args.timeout, labels={"name": f"eval-v4-shard{name}-v2", "writer": writer.split("/")[-1][:60]},
+                      secrets={"HF_TOKEN": tok}, timeout=args.timeout, labels={"name": f"eval-v4-shard{name}-v2", "writer": re.sub(r"[^A-Za-z0-9_-]", "-", writer.split("/")[-1])[:60]},
                       token=tok)
         state[f"shard{name}"] = job.id
         print(f"shard{name}: {job.id} writer={writer} seed_base={seed_base} code@{sha[:8]}", flush=True)
