@@ -71,7 +71,7 @@ STATE = ROOT / "data/evals/glimmer15_probe_state.json"
 
 def prelude(code_repo: str, *, train: bool = False) -> str:
     deps = ('"trl>=1.17.1" "peft>=0.20" "datasets>=3.0" "accelerate>=1.0" bitsandbytes' if train
-            else '"datasets>=3.0" "huggingface_hub>=0.34" "peft>=0.20" playwright')
+            else '"datasets>=3.0" "huggingface_hub>=0.34" "trl>=1.17.1" "peft>=0.20" accelerate playwright')
     return f"""set -euo pipefail
 uv pip install --system -q -U {deps} "{TRANSFORMERS_PIN}"
 VLLM_DIR=$(python3 -c 'import os, vllm; print(os.path.dirname(vllm.__file__))')
