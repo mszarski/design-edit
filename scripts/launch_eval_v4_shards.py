@@ -30,6 +30,9 @@ SHARDS = [
     # A-D yielded ~108 approved (MoE ~1/wave). E-F: stronger open-weight writer via the router (no Meta/Gemma family).
     ("E", "deepseek-ai/DeepSeek-V3.2", 82_000, "v4e", "router"),
     ("F", "deepseek-ai/DeepSeek-V3.2", 82_500, "v4f", "router"),
+    # E crashed at wave 48 (45 approved kept; scalar `order` in a check, fixed in eval_v3/tool.py); F gave 97.
+    ("G", "deepseek-ai/DeepSeek-V3.2", 83_000, "v4g", "router"),
+    ("H", "deepseek-ai/DeepSeek-V3.2", 83_500, "v4h", "router"),
 ]
 
 

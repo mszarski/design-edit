@@ -115,7 +115,9 @@ def id_and_text_problems(checks, doc, request):
     for top in checks:
         for c in _walk_checks(top):
             refs = [c.get("node"), c.get("deleted"), c.get("exists"), c.get("after"), c.get("before")]
-            refs += list(c.get("order") or []) + list(c.get("same") or [])
+            for key in ("order", "same"):
+                v = c.get(key) or []
+                refs += list(v) if isinstance(v, (list, tuple)) else [v]
             spec = c.get("new_node") if isinstance(c.get("new_node"), dict) else {}
             cnt = c.get("count") if isinstance(c.get("count"), dict) else {}
             refs += [spec.get("parent"), cnt.get("parent")]
